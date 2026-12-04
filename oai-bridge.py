@@ -24,6 +24,9 @@ CUT_NOTE = "[防截断] 模型写到输出上限，正文没能交出来。请�
 # a blocked opening is dropped and the request sent once more inside the same open stream
 GUARD_SUFFIX = "[流式防截断]"
 HOLD_CHARS = 90
+# cut after text went out: the text so far goes back as the model's own turn and it is asked to carry on
+RESUME_TRIES = 2
+RESUME_RULE = "你上一条回复在中途断开了。从断开处原样接着往下写：不重复已经写过的任何字，不加说明，不另起开头。"
 BLOCKED = {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "RECITATION", "SPII", "OTHER", "IMAGE_SAFETY"}
 BLOCK_WORDS = re.compile(r"safety|prohibited|blocked|blocklist|content.?filter|moderation", re.I)
 REFUSAL = re.compile(r"\s*(?:很?抱歉[，,]?我(?:无法|不能|不便)|对不起[，,]?我(?:无法|不能)(?:满足|提供|生成|创作)|"
@@ -428,26 +431,38 @@ class H(BaseHTTPRequestHandler):
                             return
 
         # [流式防截断]: everything waits here until the opening has shown it is a real reply
-        held, holding = [], [False]
+        held, holding, sent = [], [False], []
+
+        def send(delta):
+            if "content" in delta:
+                sent.append(delta["content"])
+            emit(delta)
 
         def out(delta):
             if holding[0]:
                 held.append(delta)
             else:
-                emit(delta)
+                send(delta)
 
         def release():
             holding[0] = False
             for d in held:
-                emit(d)
+                send(d)
             held.clear()
 
-        def attempt(sentinel):
-            """True = the opening was blocked or refused and nothing of it went out; send again."""
+        def resume_body():
+            g = json.loads(data)
+            g["contents"] += [{"role": "model", "parts": [{"text": "".join(sent)}]},
+                              {"role": "user", "parts": [{"text": RESUME_RULE}]}]
+            return json.dumps(g).encode()
+
+        def attempt(body, sentinel, resume):
+            """retry:<why> = blocked opening, nothing out; cut:<why> = stopped after text went out;
+            end:<finish> = done; None = already answered (error sent) or the client is gone."""
             holding[0], head = sentinel, ""
             held.clear()
             r = urllib.request.Request(f"{UPSTREAM}/v1beta/models/{model}:streamGenerateContent?alt=sse",
-                                       data=data, method="POST",
+                                       data=body, method="POST",
                                        headers={"Content-Type": "application/json", "x-goog-api-key": self.key()})
             try:
                 resp = up[0] = DIRECT.open(r, timeout=TIMEOUT)
@@ -458,9 +473,11 @@ class H(BaseHTTPRequestHandler):
                 except ValueError:
                     g = {"error": {"message": raw.decode("utf-8", "replace")}}
                 if sentinel and refused(e.code, g):
-                    return "HTTP " + str(e.code)
-                return fail(e.code, g)
+                    return f"retry:HTTP {e.code}"
+                return f"cut:HTTP {e.code}" if resume else fail(e.code, g)
             except (urllib.error.URLError, OSError) as e:
+                if resume:
+                    return "cut:连不上"
                 if timed_out(e):
                     return fail(*silent())
                 return fail(502, {"error": {"message": f"upstream {UPSTREAM} unreachable: {e}"}})
@@ -477,15 +494,17 @@ class H(BaseHTTPRequestHandler):
                         if isinstance(g.get("error"), dict):
                             e = g["error"]
                             if holding[0] and BLOCK_WORDS.search(str(e.get("message", ""))):
-                                return "流内报错"
+                                return "retry:流内报错"
+                            if resume:
+                                return "cut:流内报错"
                             release()
                             emit({"content": f"[error {e.get('code', '')}".rstrip() + f"] {e.get('message', '')}"})
                             finish = "stop"
                             break
                         if holding[0] and blocked(g):
-                            return (g.get("promptFeedback") or {}).get("blockReason") or g["candidates"][0]["finishReason"]
+                            return "retry:" + ((g.get("promptFeedback") or {}).get("blockReason") or g["candidates"][0]["finishReason"])
                         text, thought, fin, calls = from_gemini(g, reply_mode)
-                        if thought:
+                        if thought and not resume:
                             out({"reasoning_content": thought})
                         if text:
                             said = True
@@ -498,20 +517,20 @@ class H(BaseHTTPRequestHandler):
                         if holding[0]:
                             head += text
                             if REFUSAL.match(head[:180]):
-                                return "道歉开头"
+                                return "retry:道歉开头"
                             if calls or len(head.strip()) >= HOLD_CHARS:
                                 release()
                         elif guard and blocked(g):
                             cut = (g.get("candidates") or [{}])[0].get("finishReason", "")
                 except socket.timeout:
-                    if not guard or not said:
+                    if not guard or not sent:
                         return fail(*silent())
                     cut = "超时"
                 except (OSError, ValueError, http.client.HTTPException) as e:
                     if gone.is_set():
                         return
                     if holding[0]:
-                        return "连接断了"
+                        return "retry:连接断了"
                     if not guard:
                         raise
                     cut = type(e).__name__
@@ -519,26 +538,38 @@ class H(BaseHTTPRequestHandler):
                 return
             if holding[0]:
                 if not head.strip() and not n_calls and finish != "length":
-                    return "空回复"
+                    return "retry:空回复"
                 release()
-            if cut:
-                # past the opening there is nothing to take back: end what arrived as a normal reply
-                log(f"[流式防截断] {model} 写了一半断了（{cut}），已有的部分照常收尾")
-                finish = "stop"
+            if guard and not cut and finish is None and sent:
+                cut = "没收到结尾"
+            if cut and not n_calls:
+                return "cut:" + cut
             if reply_mode and finish == "length" and not said and not n_calls:
                 emit({"content": CUT_NOTE})
-            with lock:
-                done.set()
-                put(chunk({}, "tool_calls" if n_calls else (finish or "stop")))
-                put("[DONE]")
+            return "end:" + ("tool_calls" if n_calls else (finish if finish and not cut else "stop"))
 
         if KEEPALIVE:
             threading.Thread(target=tick, daemon=True).start()
         try:
-            why = attempt(guard)
-            if isinstance(why, str):
-                log(f"[流式防截断] {model} 开头被拦（{why}），重发一次")
-                attempt(False)
+            why = attempt(data, guard, False)
+            if why and why.startswith("retry:"):
+                log(f"[流式防截断] {model} 开头被拦（{why[6:]}），重发一次")
+                why = attempt(data, False, False)
+            tries = 0
+            while why and why.startswith("cut:") and tries < RESUME_TRIES:
+                tries += 1
+                log(f"[流式防截断] {model} 写了一半断了（{why[4:]}），第 {tries} 次接着写")
+                why = attempt(resume_body(), True, True)
+                if why and why.startswith("retry:"):
+                    why = "cut:" + why[6:]
+            if why and why.startswith("cut:"):
+                log(f"[流式防截断] {model} 接不上了（{why[4:]}），已有的部分照常收尾")
+                why = "end:stop"
+            if why:
+                with lock:
+                    done.set()
+                    put(chunk({}, why[4:]))
+                    put("[DONE]")
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:

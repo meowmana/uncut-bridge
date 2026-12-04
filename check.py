@@ -98,13 +98,18 @@ class Fake(BaseHTTPRequestHandler):
                         {"candidates": [{"content": {"parts": [{"text": "x"}]}, "finishReason": "PROHIBITED_CONTENT"}]}],
                "again": [{"candidates": [{"content": {"parts": [{"text": "x"}]}, "finishReason": "PROHIBITED_CONTENT"}]}]}
         chunks = bad[kind] if n == 1 and kind in bad else good
+        if kind in ("mid", "midfail"):
+            seen["resume"] = seen["req"]["contents"][-2:]
+            cut = [good[0], {"candidates": [{"content": {"parts": [{"text": "夜" * 100}]}}]},
+                   {"candidates": [{"content": {"parts": []}, "finishReason": "PROHIBITED_CONTENT"}]}]
+            chunks = cut if n == 1 else ([{"promptFeedback": {"blockReason": "OTHER"}}] if kind == "midfail" else [good[2]])
         if not stream:
             parts = [p for c in chunks for p in (c.get("candidates") or [{}])[0].get("content", {}).get("parts", [])]
             g = dict(chunks[-1], candidates=[dict(chunks[-1]["candidates"][0], content={"parts": parts})]) if parts else chunks[-1]
             return self._s(200, g)
         self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
         for i, c in enumerate(chunks):
-            if kind == "cut" and i == 2:
+            if kind == "cut" and i == 2 and n == 1:
                 time.sleep(0.2)
                 self.connection.shutdown(socket.SHUT_RDWR)
                 return
@@ -278,10 +283,18 @@ try:
         assert code == 200 and seen["tries"][kind] == 2, (kind, seen["tries"], out)
         assert gone_text not in out and out.count('"reasoning_content": "plan"') == 1 and "色" * 60 in out, (kind, out)
         assert '"finish_reason": "stop"' in out and out.rstrip().endswith("data: [DONE]"), (kind, out)
-    # cut after the opening went out: keep what arrived and close it as a normal reply, no second try
+    # cut after text went out: what arrived goes back as the model's turn and it carries on in the same stream
+    code, out = req("/chat/completions", {"model": "guard-mid[流式防截断]", "messages": msgs[:2], "stream": True})
+    assert seen["tries"]["mid"] == 2 and "夜" * 100 in out and "色" * 60 in out, out
+    assert out.count('"reasoning_content"') == 1 and "PROHIBITED" not in out, out
+    assert seen["resume"][0] == {"role": "model", "parts": [{"text": "夜" * 100}]} and "接着往下写" in json.dumps(seen["resume"][1], ensure_ascii=False)
+    assert '"finish_reason": "stop"' in out and out.rstrip().endswith("data: [DONE]"), out
     code, out = req("/chat/completions", {"model": "guard-cut[流式防截断]", "messages": msgs[:2], "stream": True})
-    assert seen["tries"]["cut"] == 1 and "夜" * 60 in out and "色" not in out, out
-    assert '"finish_reason": "stop"' in out and out.rstrip().endswith("data: [DONE]") and "error" not in out, out
+    assert seen["tries"]["cut"] == 2 and out.count("夜" * 60) == 2 and "色" * 60 in out, out
+    # two failed carry-ons: keep what arrived and close it as a normal reply
+    code, out = req("/chat/completions", {"model": "guard-midfail[流式防截断]", "messages": msgs[:2], "stream": True})
+    assert seen["tries"]["midfail"] == 3 and "夜" * 100 in out and "色" not in out and "error" not in out, out
+    assert '"finish_reason": "stop"' in out and out.rstrip().endswith("data: [DONE]"), out
     # the plain model does not hold or retry
     code, out = req("/chat/completions", {"model": "guard-again", "messages": msgs[:2], "stream": True})
     assert seen["tries"]["again"] == 1 and '"content": "x"' in out, out
