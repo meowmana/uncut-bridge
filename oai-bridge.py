@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """OpenAI chat/completions -> Gemini generateContent. Python 3 stdlib only."""
-import json, os, socket, threading, time, uuid, urllib.request, urllib.error
+import json, os, re, socket, threading, time, uuid, urllib.request, urllib.error
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 UPSTREAM = os.environ.get("OAI_BRIDGE_UPSTREAM", "http://127.0.0.1:8080").rstrip("/")
@@ -28,6 +28,11 @@ REPLY_TOOL = {"name": "reply", "description": "Deliver the complete reply to the
 # under [防截断] prose written outside reply() is prose Google's filter can cut mid-stream: drop that attempt, ask again
 RETRY_NOTE = "\n[防截断] 模型把正文写在了 reply 外面，已掐掉重发（第 %d 次）\n"
 LOOSE_NOTE = "\n[防截断] 模型仍把正文写在 reply 外面，这次没防住，下面是普通流式\n"
+# a reply() call typed out as text ("default_api:reply{text:...") is still plain text to Google's filter
+HAND = re.compile(r'\s*(?:call:)?(?:default_api[:.])?reply\s*[{(]\s*text\s*[:=]\s*(<ctrl46>|"""|"|\')?')
+HAND_NOTE = "\n[防截断] 模型仍没走 reply，把调用手写成了文字；壳已剥掉、整块交出，但这条没受防截断保护\n"
+RETRY_RULE = ("Your previous attempt wrote the reply as plain text. Make a real function call to reply; "
+              "never type call syntax such as default_api:reply{...} as text.")
 REPLY_RULE = "Deliver your entire reply by calling reply(text=...). Put the complete reply in text; write nothing outside the call."
 REPLY_RULE_TOOLS = ("Whenever you write to the user, deliver that entire text by calling reply(text=...) and write nothing "
                     "outside the call. The other tools stay available; call them as usual whenever they are needed.")
@@ -230,14 +235,35 @@ def from_gemini(g, reply_mode=False):
 
 
 def looping(tail):
-    """The last 600 chars are one short unit (4-60 chars) over and over: the model is stuck, not writing."""
+    """The last 600 chars are one short unit (4-60 chars) over and over: the model is stuck, not writing. -> unit length or 0"""
     t = tail[-600:]
     if len(t) < 600:
-        return False
+        return 0
     for p in range(1, 61):
         if sum(t[i] == t[i - p] for i in range(p, 600)) >= 0.95 * (600 - p):
-            return p >= 4
-    return False
+            return p if p >= 4 else 0
+    return 0
+
+
+def unwrap(s):
+    """The prose inside a reply() call the model typed out as text; None when s is not one."""
+    m = HAND.match(s)
+    if not m:
+        return None
+    s = s[m.end():]
+    p = looping(s)
+    if p:
+        i = len(s)
+        while i > p and s[i - 1] == s[i - 1 - p]:
+            i -= 1
+        s = s[:i - p]
+    return re.sub(r"\s*%s\s*[})]\s*$" % re.escape(m.group(1) or ""), "", s)
+
+
+def nudge(payload):
+    parts = payload["systemInstruction"]["parts"]
+    if parts[-1] != {"text": RETRY_RULE}:
+        parts.append({"text": RETRY_RULE})
 
 
 def dump(line):
@@ -354,7 +380,9 @@ class H(BaseHTTPRequestHandler):
             text, thought, finish, calls, loose = from_gemini(g, reply_mode)
             if text or calls or not loose.strip():
                 break
-        text += loose
+            nudge(payload)
+        bare = unwrap(loose)
+        text += loose if bare is None else bare
         if reply_mode and finish == "length" and not text and not calls:
             text = CUT_NOTE
         msg = {"role": "assistant", "content": text or (None if calls else "")}
@@ -367,9 +395,6 @@ class H(BaseHTTPRequestHandler):
                         "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": usage(g)})
 
     def stream(self, model, payload, reply_mode=False):
-        r = urllib.request.Request(f"{UPSTREAM}/v1beta/models/{model}:streamGenerateContent?alt=sse",
-                                   data=json.dumps(payload).encode(), method="POST",
-                                   headers={"Content-Type": "application/json", "x-goog-api-key": self.key()})
         base = {"id": "chatcmpl-" + uuid.uuid4().hex[:24], "object": "chat.completion.chunk",
                 "created": int(time.time()), "model": model}
         lock, done, t0, last = threading.Lock(), threading.Event(), time.monotonic(), [0.0]
@@ -428,6 +453,9 @@ class H(BaseHTTPRequestHandler):
         try:
             left = REPLY_RETRIES if reply_mode else 0
             while True:
+                r = urllib.request.Request(f"{UPSTREAM}/v1beta/models/{model}:streamGenerateContent?alt=sse",
+                                           data=json.dumps(payload).encode(), method="POST",
+                                           headers={"Content-Type": "application/json", "x-goog-api-key": self.key()})
                 try:
                     resp = up[0] = DIRECT.open(r, timeout=TIMEOUT)
                 except urllib.error.HTTPError as e:
@@ -444,6 +472,7 @@ class H(BaseHTTPRequestHandler):
                     return resp.close()
                 dump(f"# {time.strftime('%H:%M:%S')} {model} reply_mode={bool(reply_mode)} retries_left={left}")
                 finish, n_calls, said, again, tail = None, 0, False, False, ""
+                held, hand = None, False  # last try: stray prose is held until it shows whether it is a typed-out reply()
                 with resp:
                     try:
                         for line in resp:
@@ -458,7 +487,7 @@ class H(BaseHTTPRequestHandler):
                                 finish = "stop"
                                 break
                             text, thought, fin, calls, loose = from_gemini(g, reply_mode)
-                            if not (said or n_calls or text or calls):
+                            if held is None and not (said or n_calls or text or calls):
                                 if not loose.strip():
                                     loose = ""
                                 elif left:
@@ -466,7 +495,15 @@ class H(BaseHTTPRequestHandler):
                                     abort(resp)
                                     break
                                 else:
+                                    held = ""
+                            if held is not None:
+                                held, loose = held + loose, ""
+                                if not hand and HAND.match(held):
+                                    hand = True
+                                    emit({"reasoning_content": HAND_NOTE})
+                                elif not hand and len(held) >= 64:
                                     emit({"reasoning_content": LOOSE_NOTE})
+                                    held, loose = None, held
                             if thought:
                                 emit({"reasoning_content": thought})
                             if text or loose:
@@ -477,7 +514,7 @@ class H(BaseHTTPRequestHandler):
                                 n_calls += 1
                             if (g.get("candidates") or [{}])[0].get("finishReason"):
                                 finish = fin
-                            tail = (tail + loose)[-600:]
+                            tail = (tail + loose)[-600:] if held is None else held[-600:]
                             if looping(tail):
                                 print(time.strftime("%H:%M:%S"), "[防截断] reply 外的正文在复读，掐断", flush=True)
                                 finish = finish or "stop"
@@ -494,8 +531,14 @@ class H(BaseHTTPRequestHandler):
                 if not again:
                     break
                 left -= 1
+                nudge(payload)
                 print(time.strftime("%H:%M:%S"), f"[防截断] 正文写在 reply 外面，重发（还剩 {left} 次）", flush=True)
                 emit({"reasoning_content": RETRY_NOTE % (REPLY_RETRIES - left + 1)})
+            if held:
+                if not hand:
+                    emit({"reasoning_content": LOOSE_NOTE})
+                said = True
+                emit({"content": unwrap(held) if hand else held})
             if reply_mode and finish == "length" and not said and not n_calls:
                 emit({"content": CUT_NOTE})
             with lock:

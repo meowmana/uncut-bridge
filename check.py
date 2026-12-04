@@ -61,15 +61,20 @@ class Fake(BaseHTTPRequestHandler):
         model = self.path.split("/models/")[1].split(":")[0]
         hits[model] += 1
         # looseN: the first N answers put the prose in plain text instead of reply(); looper also gets stuck repeating
-        if model.startswith("looper") or (model.startswith("loose") and hits[model] <= int(model[5])):
+        # typedN: the first N answers type the reply() call out as text, then get stuck closing it
+        typed = model.startswith("typed")
+        if model.startswith("looper") or (model[:5] in ("loose", "typed") and hits[model] <= int(model[5])):
             plan = {"candidates": [{"content": {"parts": [{"text": "plan", "thought": True}]}}]}
             said = [{"text": "<rainchain>outside"}, {"text": " more"}]
+            if typed:
+                said = [{"text": "default_api:re"}, {"text": "ply{text:<rainchain>inside"}, {"text": " more}"}]
             if ":streamGenerateContent" not in self.path:
+                said += [{"text": UNIT * 60}] if typed else []
                 return self._s(200, {"candidates": [{"content": {"parts": plan["candidates"][0]["content"]["parts"] + said},
                                                      "finishReason": "STOP"}]})
             self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
             chunks = [plan] + [{"candidates": [{"content": {"parts": [t]}}]} for t in said]
-            if model.startswith("looper"):
+            if model.startswith("looper") or typed:
                 chunks += [{"candidates": [{"content": {"parts": [{"text": UNIT}]}}]}] * 400
             chunks[-1] = {"candidates": [dict(chunks[-1]["candidates"][0], finishReason="STOP")]}
             try:
@@ -269,11 +274,14 @@ try:
     code, out = req("/chat/completions", {"model": "loose1-a[防截断]", "messages": msgs, "stream": True})
     assert hits["loose1-a"] == 2 and '"content": "long reply"' in out and "outside" not in out, (hits, out)
     assert "已掐掉重发（第 2 次）" in out and "没防住" not in out and out.rstrip().endswith("data: [DONE]"), out
+    # the retry tells the model what it did wrong; a first try carries no such line
+    sysparts = lambda: [p["text"] for p in seen["req"]["systemInstruction"]["parts"]]
+    assert "real function call" in sysparts()[-1] and "real function call" not in sysparts()[-2], sysparts()
     o = json.loads(req("/chat/completions", {"model": "loose1-b[防截断]", "messages": msgs})[1])
     assert hits["loose1-b"] == 2 and o["choices"][0]["message"]["content"] == "long reply", (hits, o)
     # still outside after two more tries: let it through as an ordinary stream and say so in the reasoning
     code, out = req("/chat/completions", {"model": "loose9-a[防截断]", "messages": msgs, "stream": True})
-    assert hits["loose9-a"] == 3 and '"content": "<rainchain>outside"' in out and '"content": " more"' in out, (hits, out)
+    assert hits["loose9-a"] == 3 and '"content": "<rainchain>outside more"' in out, (hits, out)
     assert "（第 3 次）" in out and out.count("没防住") == 1 and out.rstrip().endswith("data: [DONE]"), out
     o = json.loads(req("/chat/completions", {"model": "loose9-b[防截断]", "messages": msgs})[1])
     assert hits["loose9-b"] == 3 and o["choices"][0]["message"]["content"] == "<rainchain>outside more", (hits, o)
@@ -283,8 +291,25 @@ try:
     # stray prose that gets stuck repeating one short unit is hung up on instead of running to the output limit
     code, out = req("/chat/completions", {"model": "looper[防截断]", "messages": msgs, "stream": True})
     assert hits["looper"] == 3 and 30 < out.count("finally") < 100 and out.rstrip().endswith("data: [DONE]"), (hits, out.count("finally"))
+    # past the first 64 chars ordinary stray prose streams piece by piece again
+    assert out.count(UNIT + '"') > 20, out.count(UNIT + '"')
+    # reply() typed out as text on every try: the last try is held back whole, shell and stuck tail stripped
+    code, out = req("/chat/completions", {"model": "typed9-a[防截断]", "messages": msgs, "stream": True})
+    assert hits["typed9-a"] == 3 and '"content": "<rainchain>inside more"' in out, (hits, out)
+    assert "default_api" not in out and "finally" not in out and "没防住" not in out, out
+    assert out.count("壳已剥掉") == 1 and "（第 3 次）" in out and out.rstrip().endswith("data: [DONE]"), out
+    o = json.loads(req("/chat/completions", {"model": "typed9-b[防截断]", "messages": msgs})[1])
+    assert hits["typed9-b"] == 3 and o["choices"][0]["message"]["content"] == "<rainchain>inside more", (hits, o)
+    assert sysparts().count(sysparts()[-1]) == 1, sysparts()
+    code, out = req("/chat/completions", {"model": "typed1-a[防截断]", "messages": msgs, "stream": True})
+    assert hits["typed1-a"] == 2 and '"content": "long reply"' in out and "default_api" not in out and "壳" not in out, (hits, out)
     spec = importlib.util.spec_from_file_location("bridge", br.args[1])
     bridge = importlib.util.module_from_spec(spec); spec.loader.exec_module(bridge)
+    assert bridge.unwrap("just prose") is None and bridge.unwrap("reply to her: hi") is None
+    assert bridge.unwrap('reply(text="hi there")') == "hi there"
+    assert bridge.unwrap("call:default_api:reply{text:<ctrl46>abc<ctrl46>}") == "abc"
+    assert bridge.unwrap('default_api:reply{text:她说"好"}') == '她说"好"'
+    assert bridge.unwrap("default_api:reply{text:没写完") == "没写完"
     assert bridge.looping(UNIT * 50) and bridge.looping("x" + UNIT * 50)
     assert not bridge.looping("啊" * 700) and not bridge.looping("不要" * 350) and not bridge.looping("哈哈哈，" * 50)
     assert not bridge.looping("".join(chr(0x4e00 + i * 7 % 3000) for i in range(700)))
