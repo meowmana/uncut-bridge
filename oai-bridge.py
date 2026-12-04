@@ -28,11 +28,10 @@ REPLY_TOOL = {"name": "reply", "description": "Deliver the complete reply to the
 # under [防截断] prose written outside reply() is prose Google's filter can cut mid-stream: drop that attempt, ask again
 RETRY_NOTE = "\n[防截断] 模型把正文写在了 reply 外面，已掐掉重发（第 %d 次）\n"
 LOOSE_NOTE = "\n[防截断] 模型仍把正文写在 reply 外面，这次没防住，下面是普通流式\n"
-# a reply() call typed out as text ("default_api:reply{text:...") is still plain text to Google's filter
-HAND = re.compile(r'\s*(?:call:)?(?:default_api[:.])?reply\s*[{(]\s*text\s*[:=]\s*(<ctrl46>|"""|"|\')?')
-HAND_NOTE = "\n[防截断] 模型仍没走 reply，把调用手写成了文字；壳已剥掉、整块交出，但这条没受防截断保护\n"
-RETRY_RULE = ("Your previous attempt wrote the reply as plain text. Make a real function call to reply; "
-              "never type call syntax such as default_api:reply{...} as text.")
+# a reply() call typed out as text ("<CALL>default_api:reply{text:...") stays plain text to Google's filter, and asking
+# again gets the same thing typed again: keep it, hold it back whole, hand over what is inside
+HAND = re.compile(r'\s*(?:<call>\s*)?(?:call:)?(?:default_api[:.])?reply\s*[{(]\s*text\s*[:=]\s*(<ctrl46>|"""|"|\')?', re.I)
+HAND_NOTE = "\n[防截断] 模型把 reply 调用手写成了文字；壳已剥掉、整块交出，但这条没受防截断保护\n"
 REPLY_RULE = "Deliver your entire reply by calling reply(text=...). Put the complete reply in text; write nothing outside the call."
 REPLY_RULE_TOOLS = ("Whenever you write to the user, deliver that entire text by calling reply(text=...) and write nothing "
                     "outside the call. The other tools stay available; call them as usual whenever they are needed.")
@@ -257,13 +256,7 @@ def unwrap(s):
         while i > p and s[i - 1] == s[i - 1 - p]:
             i -= 1
         s = s[:i - p]
-    return re.sub(r"\s*%s\s*[})]\s*$" % re.escape(m.group(1) or ""), "", s)
-
-
-def nudge(payload):
-    parts = payload["systemInstruction"]["parts"]
-    if parts[-1] != {"text": RETRY_RULE}:
-        parts.append({"text": RETRY_RULE})
+    return re.sub(r"\s*%s\s*[})]\s*(?:</call>)?\s*$" % re.escape(m.group(1) or ""), "", s, flags=re.I)
 
 
 def dump(line):
@@ -378,9 +371,8 @@ class H(BaseHTTPRequestHandler):
             if code != 200:
                 return self.err(code, g)
             text, thought, finish, calls, loose = from_gemini(g, reply_mode)
-            if text or calls or not loose.strip():
+            if text or calls or not loose.strip() or HAND.match(loose):
                 break
-            nudge(payload)
         bare = unwrap(loose)
         text += loose if bare is None else bare
         if reply_mode and finish == "length" and not text and not calls:
@@ -472,7 +464,7 @@ class H(BaseHTTPRequestHandler):
                     return resp.close()
                 dump(f"# {time.strftime('%H:%M:%S')} {model} reply_mode={bool(reply_mode)} retries_left={left}")
                 finish, n_calls, said, again, tail = None, 0, False, False, ""
-                held, hand = None, False  # last try: stray prose is held until it shows whether it is a typed-out reply()
+                held, hand = None, False  # stray prose is held until it shows whether it is a typed-out reply()
                 with resp:
                     try:
                         for line in resp:
@@ -490,10 +482,6 @@ class H(BaseHTTPRequestHandler):
                             if held is None and not (said or n_calls or text or calls):
                                 if not loose.strip():
                                     loose = ""
-                                elif left:
-                                    again = True
-                                    abort(resp)
-                                    break
                                 else:
                                     held = ""
                             if held is not None:
@@ -501,7 +489,11 @@ class H(BaseHTTPRequestHandler):
                                 if not hand and HAND.match(held):
                                     hand = True
                                     emit({"reasoning_content": HAND_NOTE})
-                                elif not hand and len(held) >= 64:
+                                elif not hand and (len(held) >= 64 or text or calls):
+                                    if left and not (text or calls):
+                                        again = True
+                                        abort(resp)
+                                        break
                                     emit({"reasoning_content": LOOSE_NOTE})
                                     held, loose = None, held
                             if thought:
@@ -528,10 +520,11 @@ class H(BaseHTTPRequestHandler):
                         raise
                 if gone.is_set():
                     return
+                if held and not hand and left:
+                    again = True
                 if not again:
                     break
                 left -= 1
-                nudge(payload)
                 print(time.strftime("%H:%M:%S"), f"[防截断] 正文写在 reply 外面，重发（还剩 {left} 次）", flush=True)
                 emit({"reasoning_content": RETRY_NOTE % (REPLY_RETRIES - left + 1)})
             if held:
