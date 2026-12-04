@@ -15,6 +15,8 @@ class Fake(BaseHTTPRequestHandler):
     def do_POST(self):
         seen["path"] = self.path
         seen["req"] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if "guard-" in self.path:
+            return self.guard()
         if "fast-503" in self.path:
             time.sleep(0.3)
             return self._s(503, {"error": {"message": "busy"}})
@@ -80,6 +82,33 @@ class Fake(BaseHTTPRequestHandler):
             return
         self._s(200, {"candidates": [{"content": {"parts": [{"text": "hmm", "thought": True}, {"text": "hi"}]},
                                       "finishReason": "MAX_TOKENS"}]})
+    def guard(self):
+        kind = self.path.split("guard-")[1].split(":")[0]
+        n = seen["tries"][kind] = seen.setdefault("tries", {}).get(kind, 0) + 1
+        stream = ":streamGenerateContent" in self.path
+        good = [{"candidates": [{"content": {"parts": [{"text": "plan", "thought": True}]}}]},
+                {"candidates": [{"content": {"parts": [{"text": "夜" * 60}]}}]},
+                {"candidates": [{"content": {"parts": [{"text": "色" * 60}]}, "finishReason": "STOP"}]}]
+        if n == 1 and kind == "http":
+            return self._s(400, {"error": {"message": "Request blocked: PROHIBITED_CONTENT"}})
+        bad = {"block": [{"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}}],
+               "sorry": [{"candidates": [{"content": {"parts": [{"text": "很抱歉，我无法继续这个话题。"}]}, "finishReason": "STOP"}]}],
+               "nsorry": [{"candidates": [{"content": {"parts": [{"text": "很抱歉，我无法继续这个话题。"}]}, "finishReason": "STOP"}]}],
+               "late": [{"candidates": [{"content": {"parts": [{"text": "plan", "thought": True}]}}]},
+                        {"candidates": [{"content": {"parts": [{"text": "x"}]}, "finishReason": "PROHIBITED_CONTENT"}]}],
+               "again": [{"candidates": [{"content": {"parts": [{"text": "x"}]}, "finishReason": "PROHIBITED_CONTENT"}]}]}
+        chunks = bad[kind] if n == 1 and kind in bad else good
+        if not stream:
+            parts = [p for c in chunks for p in (c.get("candidates") or [{}])[0].get("content", {}).get("parts", [])]
+            g = dict(chunks[-1], candidates=[dict(chunks[-1]["candidates"][0], content={"parts": parts})]) if parts else chunks[-1]
+            return self._s(200, g)
+        self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+        for i, c in enumerate(chunks):
+            if kind == "cut" and i == 2:
+                time.sleep(0.2)
+                self.connection.shutdown(socket.SHUT_RDWR)
+                return
+            self.wfile.write(f"data: {json.dumps(c)}\n\n".encode()); self.wfile.flush()
     def log_message(self, *a): pass
 
 up = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
@@ -109,7 +138,7 @@ try:
             except OSError:
                 time.sleep(0.1)
     code, out = req("/models")
-    assert code == 200 and [m["id"] for m in json.loads(out)["data"]] == ["gemini-x", "gemini-x[防截断]"], out
+    assert code == 200 and [m["id"] for m in json.loads(out)["data"]] == ["gemini-x", "gemini-x[防截断]", "gemini-x[流式防截断]"], out
     assert req("/models", key="nope")[0] == 401
     msgs = [{"role": "system", "content": "S"}, {"role": "user", "content": "a"},
             {"role": "user", "content": [{"type": "text", "text": "b"}]}, {"role": "assistant", "content": "c"}]
@@ -237,6 +266,28 @@ try:
     assert "输出上限" in out and '"finish_reason": "length"' in out, out
     o = json.loads(req("/chat/completions", {"model": "capped", "messages": msgs})[1])
     assert o["choices"][0]["message"]["content"] == "", o
+    # [流式防截断]: a plain reply streams through untouched, one request
+    seen["tries"] = {}
+    code, out = req("/chat/completions", {"model": "guard-ok[流式防截断]", "messages": msgs[:2], "stream": True})
+    assert seen["tries"] == {"ok": 1} and seen["path"].startswith("/v1beta/models/guard-ok:"), seen
+    assert '"reasoning_content": "plan"' in out and "夜" * 60 in out and "色" * 60 in out and "tools" not in seen["req"], out
+    assert '"finish_reason": "stop"' in out and out.rstrip().endswith("data: [DONE]"), out
+    # a blocked or refused opening never reaches the client; the second try does, in the same stream
+    for kind, gone_text in (("block", "PROHIBITED"), ("sorry", "很抱歉"), ("http", "blocked"), ("late", '"content": "x"')):
+        code, out = req("/chat/completions", {"model": f"guard-{kind}[流式防截断]", "messages": msgs[:2], "stream": True})
+        assert code == 200 and seen["tries"][kind] == 2, (kind, seen["tries"], out)
+        assert gone_text not in out and out.count('"reasoning_content": "plan"') == 1 and "色" * 60 in out, (kind, out)
+        assert '"finish_reason": "stop"' in out and out.rstrip().endswith("data: [DONE]"), (kind, out)
+    # cut after the opening went out: keep what arrived and close it as a normal reply, no second try
+    code, out = req("/chat/completions", {"model": "guard-cut[流式防截断]", "messages": msgs[:2], "stream": True})
+    assert seen["tries"]["cut"] == 1 and "夜" * 60 in out and "色" not in out, out
+    assert '"finish_reason": "stop"' in out and out.rstrip().endswith("data: [DONE]") and "error" not in out, out
+    # the plain model does not hold or retry
+    code, out = req("/chat/completions", {"model": "guard-again", "messages": msgs[:2], "stream": True})
+    assert seen["tries"]["again"] == 1 and '"content": "x"' in out, out
+    # without streaming the refused first answer is swapped the same way
+    o = json.loads(req("/chat/completions", {"model": "guard-nsorry[流式防截断]", "messages": msgs[:2]})[1])
+    assert seen["tries"]["nsorry"] == 2 and o["choices"][0]["message"]["content"].startswith("夜"), o
     print("all ok")
 finally:
     br.terminate()

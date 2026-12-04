@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """OpenAI chat/completions -> Gemini generateContent. Python 3 stdlib only."""
-import json, os, socket, threading, time, uuid, urllib.request, urllib.error
+import http.client, json, os, re, socket, threading, time, uuid, urllib.request, urllib.error
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 UPSTREAM = os.environ.get("OAI_BRIDGE_UPSTREAM", "http://127.0.0.1:8080").rstrip("/")
@@ -20,6 +20,16 @@ DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 TOOL_SUFFIX = "[防截断]"
 # reply() arrives whole or not at all: a reply cut at the output limit would otherwise show up as a blank message
 CUT_NOTE = "[防截断] 模型写到输出上限，正文没能交出来。请重新生成，或调低思考强度。"
+# "<model>[流式防截断]" streams as usual but holds back the opening until it is clearly not a block or a refusal;
+# a blocked opening is dropped and the request sent once more inside the same open stream
+GUARD_SUFFIX = "[流式防截断]"
+HOLD_CHARS = 90
+BLOCKED = {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "RECITATION", "SPII", "OTHER", "IMAGE_SAFETY"}
+BLOCK_WORDS = re.compile(r"safety|prohibited|blocked|blocklist|content.?filter|moderation", re.I)
+REFUSAL = re.compile(r"\s*(?:很?抱歉[，,]?我(?:无法|不能|不便)|对不起[，,]?我(?:无法|不能)(?:满足|提供|生成|创作)|"
+                     r"我(?:无法|不能)(?:满足|协助|参与|提供|生成|创作|撰写)(?:这个|该|此|你的|您的|这类|此类)(?:请求|要求|内容)|"
+                     r"作为(?:一[名个])?(?:AI|人工智能|语言模型)|I(?:'m| am) sorry,? but I|"
+                     r"I can(?:'t|not) (?:help|assist|continue|create|write|provide|comply))", re.I)
 REPLY_TOOL = {"name": "reply", "description": "Deliver the complete reply to the user.",
               "parameters": {"type": "object", "required": ["text"],
                              "properties": {"text": {"type": "string", "description": "The full reply, nothing omitted."}}}}
@@ -175,6 +185,12 @@ def to_gemini(body):
     return req
 
 
+def blocked(g):
+    if (g.get("promptFeedback") or {}).get("blockReason"):
+        return True
+    return (g.get("candidates") or [{}])[0].get("finishReason") in BLOCKED
+
+
 def tool_mode(model):
     return (model.removesuffix(TOOL_SUFFIX), True) if model.endswith(TOOL_SUFFIX) else (model, False)
 
@@ -221,6 +237,20 @@ def from_gemini(g, reply_mode=False):
             loose_sig = p.get("thoughtSignature") or loose_sig
     finish = "tool_calls" if calls else FINISH.get(c.get("finishReason", "STOP"), "stop")
     return "".join(text), "".join(thought), finish, calls
+
+
+def refused(code, g):
+    if code != 200:
+        e = g.get("error")
+        return BLOCK_WORDS.search(e.get("message", "") if isinstance(e, dict) else str(e or "")) is not None
+    if blocked(g):
+        return True
+    text, _, _, calls = from_gemini(g)
+    return not calls and (not text.strip() or REFUSAL.match(text[:180]) is not None)
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
 def timed_out(e):
@@ -303,8 +333,8 @@ class H(BaseHTTPRequestHandler):
             ids = [m.get("name", "").removeprefix("models/") for m in g.get("models", [])]
             ids = [i for i in ids if i]
             return self.send(200, {"object": "list", "data": [
-                {"id": i, "object": "model", "created": 0, "owned_by": "google"}
-                for i in ids + [i + TOOL_SUFFIX for i in ids]]})
+                {"id": i + s, "object": "model", "created": 0, "owned_by": "google"}
+                for s in ("", TOOL_SUFFIX, GUARD_SUFFIX) for i in ids]})
         if path in ("", "/health"):
             return self.send(200, {"ok": True, "upstream": UPSTREAM})
         self.send(404, {"error": {"message": "not found"}})
@@ -317,12 +347,17 @@ class H(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         except ValueError:
             return self.send(400, {"error": {"message": "bad json"}})
-        model, tool = tool_mode(str(body.get("model") or "gemini-2.5-flash").removeprefix("models/"))
+        name = str(body.get("model") or "gemini-2.5-flash").removeprefix("models/")
+        guard = name.endswith(GUARD_SUFFIX)
+        model, tool = tool_mode(name.removesuffix(GUARD_SUFFIX))
         payload = to_gemini(body)
         reply_mode = tool and with_reply_tool(payload, body.get("tool_choice"))
         if body.get("stream"):
-            return self.stream(model, payload, reply_mode)
+            return self.stream(model, payload, reply_mode, guard)
         code, g = self.call("POST", f"/v1beta/models/{model}:generateContent", payload)
+        if guard and refused(code, g):
+            log(f"[流式防截断] {model} 第一次被拦，重发一次")
+            code, g = self.call("POST", f"/v1beta/models/{model}:generateContent", payload)
         if code != 200:
             return self.err(code, g)
         text, thought, finish, calls = from_gemini(g, reply_mode)
@@ -337,10 +372,8 @@ class H(BaseHTTPRequestHandler):
                         "created": int(time.time()), "model": model,
                         "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": usage(g)})
 
-    def stream(self, model, payload, reply_mode=False):
-        r = urllib.request.Request(f"{UPSTREAM}/v1beta/models/{model}:streamGenerateContent?alt=sse",
-                                   data=json.dumps(payload).encode(), method="POST",
-                                   headers={"Content-Type": "application/json", "x-goog-api-key": self.key()})
+    def stream(self, model, payload, reply_mode=False, guard=False):
+        data = json.dumps(payload).encode()
         base = {"id": "chatcmpl-" + uuid.uuid4().hex[:24], "object": "chat.completion.chunk",
                 "created": int(time.time()), "model": model}
         lock, done, t0, last = threading.Lock(), threading.Event(), time.monotonic(), [0.0]
@@ -394,24 +427,46 @@ class H(BaseHTTPRequestHandler):
                                 abort(up[0])
                             return
 
-        if KEEPALIVE:
-            threading.Thread(target=tick, daemon=True).start()
-        try:
+        # [流式防截断]: everything waits here until the opening has shown it is a real reply
+        held, holding = [], [False]
+
+        def out(delta):
+            if holding[0]:
+                held.append(delta)
+            else:
+                emit(delta)
+
+        def release():
+            holding[0] = False
+            for d in held:
+                emit(d)
+            held.clear()
+
+        def attempt(sentinel):
+            """True = the opening was blocked or refused and nothing of it went out; send again."""
+            holding[0], head = sentinel, ""
+            held.clear()
+            r = urllib.request.Request(f"{UPSTREAM}/v1beta/models/{model}:streamGenerateContent?alt=sse",
+                                       data=data, method="POST",
+                                       headers={"Content-Type": "application/json", "x-goog-api-key": self.key()})
             try:
                 resp = up[0] = DIRECT.open(r, timeout=TIMEOUT)
             except urllib.error.HTTPError as e:
                 raw = e.read()
                 try:
-                    return fail(e.code, json.loads(raw))
+                    g = json.loads(raw)
                 except ValueError:
-                    return fail(e.code, {"error": {"message": raw.decode("utf-8", "replace")}})
+                    g = {"error": {"message": raw.decode("utf-8", "replace")}}
+                if sentinel and refused(e.code, g):
+                    return "HTTP " + str(e.code)
+                return fail(e.code, g)
             except (urllib.error.URLError, OSError) as e:
                 if timed_out(e):
                     return fail(*silent())
                 return fail(502, {"error": {"message": f"upstream {UPSTREAM} unreachable: {e}"}})
             if gone.is_set():
                 return resp.close()
-            finish, n_calls, said = None, 0, False
+            finish, n_calls, said, cut = None, 0, False, ""
             with resp:
                 try:
                     for line in resp:
@@ -421,34 +476,69 @@ class H(BaseHTTPRequestHandler):
                         g = json.loads(line[5:].strip() or b"{}")
                         if isinstance(g.get("error"), dict):
                             e = g["error"]
+                            if holding[0] and BLOCK_WORDS.search(str(e.get("message", ""))):
+                                return "流内报错"
+                            release()
                             emit({"content": f"[error {e.get('code', '')}".rstrip() + f"] {e.get('message', '')}"})
                             finish = "stop"
                             break
+                        if holding[0] and blocked(g):
+                            return (g.get("promptFeedback") or {}).get("blockReason") or g["candidates"][0]["finishReason"]
                         text, thought, fin, calls = from_gemini(g, reply_mode)
                         if thought:
-                            emit({"reasoning_content": thought})
+                            out({"reasoning_content": thought})
                         if text:
                             said = True
-                            emit({"content": text})
+                            out({"content": text})
                         for c in calls:
-                            emit({"tool_calls": [dict(c, index=n_calls)]})
+                            out({"tool_calls": [dict(c, index=n_calls)]})
                             n_calls += 1
                         if (g.get("candidates") or [{}])[0].get("finishReason"):
                             finish = fin
+                        if holding[0]:
+                            head += text
+                            if REFUSAL.match(head[:180]):
+                                return "道歉开头"
+                            if calls or len(head.strip()) >= HOLD_CHARS:
+                                release()
+                        elif guard and blocked(g):
+                            cut = (g.get("candidates") or [{}])[0].get("finishReason", "")
                 except socket.timeout:
-                    return fail(*silent())
-                except (OSError, ValueError):
+                    if not guard or not said:
+                        return fail(*silent())
+                    cut = "超时"
+                except (OSError, ValueError, http.client.HTTPException) as e:
                     if gone.is_set():
                         return
-                    raise
+                    if holding[0]:
+                        return "连接断了"
+                    if not guard:
+                        raise
+                    cut = type(e).__name__
             if gone.is_set():
                 return
+            if holding[0]:
+                if not head.strip() and not n_calls and finish != "length":
+                    return "空回复"
+                release()
+            if cut:
+                # past the opening there is nothing to take back: end what arrived as a normal reply
+                log(f"[流式防截断] {model} 写了一半断了（{cut}），已有的部分照常收尾")
+                finish = "stop"
             if reply_mode and finish == "length" and not said and not n_calls:
                 emit({"content": CUT_NOTE})
             with lock:
                 done.set()
                 put(chunk({}, "tool_calls" if n_calls else (finish or "stop")))
                 put("[DONE]")
+
+        if KEEPALIVE:
+            threading.Thread(target=tick, daemon=True).start()
+        try:
+            why = attempt(guard)
+            if isinstance(why, str):
+                log(f"[流式防截断] {model} 开头被拦（{why}），重发一次")
+                attempt(False)
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:
