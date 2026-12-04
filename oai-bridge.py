@@ -8,6 +8,8 @@ HOST = os.environ.get("OAI_BRIDGE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("OAI_BRIDGE_PORT", "8765"))
 KEEPALIVE = os.environ.get("OAI_BRIDGE_KEEPALIVE", "1") != "0"
 TIMEOUT = float(os.environ.get("OAI_BRIDGE_TIMEOUT", "600"))
+REPLY_RETRIES = int(os.environ.get("OAI_BRIDGE_REPLY_RETRIES", "2"))
+DUMP = os.environ.get("OAI_BRIDGE_DUMP", "")
 SAFETY = [{"category": c, "threshold": "BLOCK_NONE"} for c in (
     "HARM_CATEGORY_HARASSMENT", "HARM_CATEGORY_HATE_SPEECH",
     "HARM_CATEGORY_SEXUALLY_EXPLICIT", "HARM_CATEGORY_DANGEROUS_CONTENT")]
@@ -23,6 +25,9 @@ CUT_NOTE = "[防截断] 模型写到输出上限，正文没能交出来。请�
 REPLY_TOOL = {"name": "reply", "description": "Deliver the complete reply to the user.",
               "parameters": {"type": "object", "required": ["text"],
                              "properties": {"text": {"type": "string", "description": "The full reply, nothing omitted."}}}}
+# under [防截断] prose written outside reply() is prose Google's filter can cut mid-stream: drop that attempt, ask again
+RETRY_NOTE = "\n[防截断] 模型把正文写在了 reply 外面，已掐掉重发（第 %d 次）\n"
+LOOSE_NOTE = "\n[防截断] 模型仍把正文写在 reply 外面，这次没防住，下面是普通流式\n"
 REPLY_RULE = "Deliver your entire reply by calling reply(text=...). Put the complete reply in text; write nothing outside the call."
 REPLY_RULE_TOOLS = ("Whenever you write to the user, deliver that entire text by calling reply(text=...) and write nothing "
                     "outside the call. The other tools stay available; call them as usual whenever they are needed.")
@@ -192,12 +197,13 @@ def with_reply_tool(req, choice):
 
 
 def from_gemini(g, reply_mode=False):
+    """-> text, thought, finish, calls, loose. loose = plain text written while reply() was the only way to speak."""
     cands = g.get("candidates") or []
     if not cands:
         reason = (g.get("promptFeedback") or {}).get("blockReason", "")
-        return "", "", "content_filter" if reason else "stop", []
+        return "", "", "content_filter" if reason else "stop", [], ""
     c = cands[0]
-    text, thought, calls, loose_sig = [], [], [], None
+    text, thought, calls, loose, loose_sig = [], [], [], [], None
     for p in (c.get("content") or {}).get("parts", []):
         if p.get("thought"):
             thought.append(p.get("text", ""))
@@ -215,12 +221,29 @@ def from_gemini(g, reply_mode=False):
                 calls.append({"id": cid, "type": "function",
                               "function": {"name": fc.get("name", ""), "arguments": json.dumps(args, ensure_ascii=False)}})
         elif "text" in p:
-            text.append(p["text"] or "")
+            (loose if reply_mode else text).append(p["text"] or "")
         else:
             # the signature can travel as a part of its own just ahead of the call it belongs to
             loose_sig = p.get("thoughtSignature") or loose_sig
     finish = "tool_calls" if calls else FINISH.get(c.get("finishReason", "STOP"), "stop")
-    return "".join(text), "".join(thought), finish, calls
+    return "".join(text), "".join(thought), finish, calls, "".join(loose)
+
+
+def looping(tail):
+    """The last 600 chars are one short unit (4-60 chars) over and over: the model is stuck, not writing."""
+    t = tail[-600:]
+    if len(t) < 600:
+        return False
+    for p in range(1, 61):
+        if sum(t[i] == t[i - p] for i in range(p, 600)) >= 0.95 * (600 - p):
+            return p >= 4
+    return False
+
+
+def dump(line):
+    if DUMP:
+        with open(DUMP, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
 
 
 def timed_out(e):
@@ -322,10 +345,16 @@ class H(BaseHTTPRequestHandler):
         reply_mode = tool and with_reply_tool(payload, body.get("tool_choice"))
         if body.get("stream"):
             return self.stream(model, payload, reply_mode)
-        code, g = self.call("POST", f"/v1beta/models/{model}:generateContent", payload)
-        if code != 200:
-            return self.err(code, g)
-        text, thought, finish, calls = from_gemini(g, reply_mode)
+        for left in range(REPLY_RETRIES if reply_mode else 0, -1, -1):
+            code, g = self.call("POST", f"/v1beta/models/{model}:generateContent", payload)
+            dump(f"# {time.strftime('%H:%M:%S')} {model} reply_mode={bool(reply_mode)} status={code}")
+            dump(json.dumps(g, ensure_ascii=False))
+            if code != 200:
+                return self.err(code, g)
+            text, thought, finish, calls, loose = from_gemini(g, reply_mode)
+            if text or calls or not loose.strip():
+                break
+        text += loose
         if reply_mode and finish == "length" and not text and not calls:
             text = CUT_NOTE
         msg = {"role": "assistant", "content": text or (None if calls else "")}
@@ -397,52 +426,76 @@ class H(BaseHTTPRequestHandler):
         if KEEPALIVE:
             threading.Thread(target=tick, daemon=True).start()
         try:
-            try:
-                resp = up[0] = DIRECT.open(r, timeout=TIMEOUT)
-            except urllib.error.HTTPError as e:
-                raw = e.read()
+            left = REPLY_RETRIES if reply_mode else 0
+            while True:
                 try:
-                    return fail(e.code, json.loads(raw))
-                except ValueError:
-                    return fail(e.code, {"error": {"message": raw.decode("utf-8", "replace")}})
-            except (urllib.error.URLError, OSError) as e:
-                if timed_out(e):
-                    return fail(*silent())
-                return fail(502, {"error": {"message": f"upstream {UPSTREAM} unreachable: {e}"}})
-            if gone.is_set():
-                return resp.close()
-            finish, n_calls, said = None, 0, False
-            with resp:
-                try:
-                    for line in resp:
-                        line = line.strip()
-                        if not line.startswith(b"data:"):
-                            continue
-                        g = json.loads(line[5:].strip() or b"{}")
-                        if isinstance(g.get("error"), dict):
-                            e = g["error"]
-                            emit({"content": f"[error {e.get('code', '')}".rstrip() + f"] {e.get('message', '')}"})
-                            finish = "stop"
-                            break
-                        text, thought, fin, calls = from_gemini(g, reply_mode)
-                        if thought:
-                            emit({"reasoning_content": thought})
-                        if text:
-                            said = True
-                            emit({"content": text})
-                        for c in calls:
-                            emit({"tool_calls": [dict(c, index=n_calls)]})
-                            n_calls += 1
-                        if (g.get("candidates") or [{}])[0].get("finishReason"):
-                            finish = fin
-                except socket.timeout:
-                    return fail(*silent())
-                except (OSError, ValueError):
-                    if gone.is_set():
-                        return
-                    raise
-            if gone.is_set():
-                return
+                    resp = up[0] = DIRECT.open(r, timeout=TIMEOUT)
+                except urllib.error.HTTPError as e:
+                    raw = e.read()
+                    try:
+                        return fail(e.code, json.loads(raw))
+                    except ValueError:
+                        return fail(e.code, {"error": {"message": raw.decode("utf-8", "replace")}})
+                except (urllib.error.URLError, OSError) as e:
+                    if timed_out(e):
+                        return fail(*silent())
+                    return fail(502, {"error": {"message": f"upstream {UPSTREAM} unreachable: {e}"}})
+                if gone.is_set():
+                    return resp.close()
+                dump(f"# {time.strftime('%H:%M:%S')} {model} reply_mode={bool(reply_mode)} retries_left={left}")
+                finish, n_calls, said, again, tail = None, 0, False, False, ""
+                with resp:
+                    try:
+                        for line in resp:
+                            line = line.strip()
+                            if not line.startswith(b"data:"):
+                                continue
+                            dump(line.decode("utf-8", "replace"))
+                            g = json.loads(line[5:].strip() or b"{}")
+                            if isinstance(g.get("error"), dict):
+                                e = g["error"]
+                                emit({"content": f"[error {e.get('code', '')}".rstrip() + f"] {e.get('message', '')}"})
+                                finish = "stop"
+                                break
+                            text, thought, fin, calls, loose = from_gemini(g, reply_mode)
+                            if not (said or n_calls or text or calls):
+                                if not loose.strip():
+                                    loose = ""
+                                elif left:
+                                    again = True
+                                    abort(resp)
+                                    break
+                                else:
+                                    emit({"reasoning_content": LOOSE_NOTE})
+                            if thought:
+                                emit({"reasoning_content": thought})
+                            if text or loose:
+                                said = True
+                                emit({"content": text + loose})
+                            for c in calls:
+                                emit({"tool_calls": [dict(c, index=n_calls)]})
+                                n_calls += 1
+                            if (g.get("candidates") or [{}])[0].get("finishReason"):
+                                finish = fin
+                            tail = (tail + loose)[-600:]
+                            if looping(tail):
+                                print(time.strftime("%H:%M:%S"), "[防截断] reply 外的正文在复读，掐断", flush=True)
+                                finish = finish or "stop"
+                                abort(resp)
+                                break
+                    except socket.timeout:
+                        return fail(*silent())
+                    except (OSError, ValueError):
+                        if gone.is_set():
+                            return
+                        raise
+                if gone.is_set():
+                    return
+                if not again:
+                    break
+                left -= 1
+                print(time.strftime("%H:%M:%S"), f"[防截断] 正文写在 reply 外面，重发（还剩 {left} 次）", flush=True)
+                emit({"reasoning_content": RETRY_NOTE % (REPLY_RETRIES - left + 1)})
             if reply_mode and finish == "length" and not said and not n_calls:
                 emit({"content": CUT_NOTE})
             with lock:

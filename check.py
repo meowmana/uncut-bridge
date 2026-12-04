@@ -1,8 +1,10 @@
 """Self-check: fake Gemini upstream + bridge, asserts the translation. Run: python check.py"""
-import json, os, socket, subprocess, sys, threading, time, urllib.request, urllib.error
+import collections, importlib.util, json, os, socket, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 seen = {}
+hits = collections.Counter()
+UNIT = "}]}>!]}]finally"
 
 class Fake(BaseHTTPRequestHandler):
     def _s(self, code, o):
@@ -56,6 +58,27 @@ class Fake(BaseHTTPRequestHandler):
             self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
             self.wfile.write(f"data: {json.dumps(cut)}\n\n".encode()); self.wfile.flush()
             return
+        model = self.path.split("/models/")[1].split(":")[0]
+        hits[model] += 1
+        # looseN: the first N answers put the prose in plain text instead of reply(); looper also gets stuck repeating
+        if model.startswith("looper") or (model.startswith("loose") and hits[model] <= int(model[5])):
+            plan = {"candidates": [{"content": {"parts": [{"text": "plan", "thought": True}]}}]}
+            said = [{"text": "<rainchain>outside"}, {"text": " more"}]
+            if ":streamGenerateContent" not in self.path:
+                return self._s(200, {"candidates": [{"content": {"parts": plan["candidates"][0]["content"]["parts"] + said},
+                                                     "finishReason": "STOP"}]})
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+            chunks = [plan] + [{"candidates": [{"content": {"parts": [t]}}]} for t in said]
+            if model.startswith("looper"):
+                chunks += [{"candidates": [{"content": {"parts": [{"text": UNIT}]}}]}] * 400
+            chunks[-1] = {"candidates": [dict(chunks[-1]["candidates"][0], finishReason="STOP")]}
+            try:
+                for c in chunks:
+                    self.wfile.write(f"data: {json.dumps(c)}\n\n".encode()); self.wfile.flush()
+                    time.sleep(0.002)
+            except OSError:
+                pass
+            return
         names = [d["name"] for t in seen["req"].get("tools", []) for d in t["functionDeclarations"]]
         called = []
         if "fill" in names:
@@ -89,7 +112,9 @@ env = dict(os.environ, OAI_BRIDGE_UPSTREAM=f"http://127.0.0.1:{up.server_port}",
 br = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "oai-bridge.py")],
                       env=env, stdout=subprocess.DEVNULL)
 short = subprocess.Popen(br.args, env=dict(env, OAI_BRIDGE_PORT="18767", OAI_BRIDGE_TIMEOUT="2"), stdout=subprocess.DEVNULL)
-quiet = subprocess.Popen(br.args, env=dict(env, OAI_BRIDGE_PORT="18766", OAI_BRIDGE_KEEPALIVE="0"), stdout=subprocess.DEVNULL)
+dump_path = tempfile.mkstemp(suffix=".log")[1]
+quiet = subprocess.Popen(br.args, env=dict(env, OAI_BRIDGE_PORT="18766", OAI_BRIDGE_KEEPALIVE="0", OAI_BRIDGE_DUMP=dump_path),
+                         stdout=subprocess.DEVNULL)
 B = "http://127.0.0.1:18765/v1"
 
 def req(path, body=None, key="k1", base=None):
@@ -208,6 +233,9 @@ try:
     code, out = req("/chat/completions", {"model": "slow-body", "messages": msgs[:2], "stream": True}, base=Q)
     assert code == 200 and beat not in out and '"content": "late"' in out and out.rstrip().endswith("data: [DONE]"), out
     assert req("/chat/completions", {"model": "slow-503", "messages": msgs[:2], "stream": True}, base=Q)[0] == 503
+    # OAI_BRIDGE_DUMP keeps what Gemini sent, line for line
+    logged = open(dump_path, encoding="utf-8").read()
+    assert "# " in logged and "slow-body reply_mode=False" in logged and '"text": "late"' in logged, logged
     # an upstream that goes quiet past OAI_BRIDGE_TIMEOUT says so instead of ending the stream empty
     S = "http://127.0.0.1:18767/v1"
     for stream in (True, False):
@@ -237,8 +265,32 @@ try:
     assert "输出上限" in out and '"finish_reason": "length"' in out, out
     o = json.loads(req("/chat/completions", {"model": "capped", "messages": msgs})[1])
     assert o["choices"][0]["message"]["content"] == "", o
+    # [防截断] and the prose arrives outside reply(): that attempt is dropped and asked again, the stray text never shown
+    code, out = req("/chat/completions", {"model": "loose1-a[防截断]", "messages": msgs, "stream": True})
+    assert hits["loose1-a"] == 2 and '"content": "long reply"' in out and "outside" not in out, (hits, out)
+    assert "已掐掉重发（第 2 次）" in out and "没防住" not in out and out.rstrip().endswith("data: [DONE]"), out
+    o = json.loads(req("/chat/completions", {"model": "loose1-b[防截断]", "messages": msgs})[1])
+    assert hits["loose1-b"] == 2 and o["choices"][0]["message"]["content"] == "long reply", (hits, o)
+    # still outside after two more tries: let it through as an ordinary stream and say so in the reasoning
+    code, out = req("/chat/completions", {"model": "loose9-a[防截断]", "messages": msgs, "stream": True})
+    assert hits["loose9-a"] == 3 and '"content": "<rainchain>outside"' in out and '"content": " more"' in out, (hits, out)
+    assert "（第 3 次）" in out and out.count("没防住") == 1 and out.rstrip().endswith("data: [DONE]"), out
+    o = json.loads(req("/chat/completions", {"model": "loose9-b[防截断]", "messages": msgs})[1])
+    assert hits["loose9-b"] == 3 and o["choices"][0]["message"]["content"] == "<rainchain>outside more", (hits, o)
+    # without the suffix plain text is just the reply
+    code, out = req("/chat/completions", {"model": "loose9-c", "messages": msgs, "stream": True})
+    assert hits["loose9-c"] == 1 and "outside" in out and "防截断" not in out, (hits, out)
+    # stray prose that gets stuck repeating one short unit is hung up on instead of running to the output limit
+    code, out = req("/chat/completions", {"model": "looper[防截断]", "messages": msgs, "stream": True})
+    assert hits["looper"] == 3 and 30 < out.count("finally") < 100 and out.rstrip().endswith("data: [DONE]"), (hits, out.count("finally"))
+    spec = importlib.util.spec_from_file_location("bridge", br.args[1])
+    bridge = importlib.util.module_from_spec(spec); spec.loader.exec_module(bridge)
+    assert bridge.looping(UNIT * 50) and bridge.looping("x" + UNIT * 50)
+    assert not bridge.looping("啊" * 700) and not bridge.looping("不要" * 350) and not bridge.looping("哈哈哈，" * 50)
+    assert not bridge.looping("".join(chr(0x4e00 + i * 7 % 3000) for i in range(700)))
     print("all ok")
 finally:
+    os.unlink(dump_path)
     br.terminate()
     quiet.terminate()
     short.terminate()
