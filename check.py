@@ -41,6 +41,35 @@ class Fake(BaseHTTPRequestHandler):
                 except TimeoutError:
                     pass
             return
+        if "drip" in self.path:
+            # never a word, but enough comment lines that no read ever times out
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+            seen.pop("drip_end", None)
+            t = time.time()
+            self.connection.settimeout(0.2)
+            while time.time() - t < 12:
+                try:
+                    self.wfile.write(b": ping\n\n"); self.wfile.flush()
+                    if self.connection.recv(1) == b"":
+                        break
+                except socket.timeout:
+                    pass
+                except OSError:
+                    break
+            seen["drip_end"] = time.time() - t
+            return
+        if "slow-reply" in self.path:
+            # reply() arrives inside the wait and the stream then outlives it
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+            time.sleep(2.5)
+            for w, fin in (("first", {}), (" last", {"finishReason": "STOP"})):
+                part = {"functionCall": {"name": "reply", "args": {"text": w}}}
+                self.wfile.write(f"data: {json.dumps({'candidates': [dict(content={'parts': [part]}, **fin)]})}\n\n".encode())
+                self.wfile.flush(); time.sleep(0 if fin else 3)
+            return
+        if "mute-long" in self.path:
+            time.sleep(8)
+            return
         if "mute" in self.path:
             time.sleep(3.5)
             return self._s(200, {"candidates": [{"content": {"parts": [{"text": "too late"}]}, "finishReason": "STOP"}]})
@@ -117,6 +146,8 @@ env = dict(os.environ, OAI_BRIDGE_UPSTREAM=f"http://127.0.0.1:{up.server_port}",
 br = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "oai-bridge.py")],
                       env=env, stdout=subprocess.DEVNULL)
 short = subprocess.Popen(br.args, env=dict(env, OAI_BRIDGE_PORT="18767", OAI_BRIDGE_TIMEOUT="2"), stdout=subprocess.DEVNULL)
+waits = [subprocess.Popen(br.args, env=dict(env, OAI_BRIDGE_PORT=str(p), OAI_BRIDGE_WAIT="4", OAI_BRIDGE_KEEPALIVE=k),
+                          stdout=subprocess.DEVNULL) for p, k in ((18768, "1"), (18769, "0"))]
 dump_path = tempfile.mkstemp(suffix=".log")[1]
 quiet = subprocess.Popen(br.args, env=dict(env, OAI_BRIDGE_PORT="18766", OAI_BRIDGE_KEEPALIVE="0", OAI_BRIDGE_DUMP=dump_path),
                          stdout=subprocess.DEVNULL)
@@ -132,7 +163,7 @@ def req(path, body=None, key="k1", base=None):
         return e.code, e.read().decode()
 
 try:
-    for port in (18765, 18766, 18767):
+    for port in (18765, 18766, 18767, 18768, 18769):
         for _ in range(50):
             try:
                 urllib.request.urlopen(f"http://127.0.0.1:{port}/health"); break
@@ -298,6 +329,27 @@ try:
     assert out.count("壳已剥掉") == 1 and "重发" not in out and "没防住" not in out and out.rstrip().endswith("data: [DONE]"), out
     o = json.loads(req("/chat/completions", {"model": "typed9-b[防截断]", "messages": msgs})[1])
     assert hits["typed9-b"] == 1 and o["choices"][0]["message"]["content"] == "<rainchain>inside more", (hits, o)
+    # [防截断] with not one word inside OAI_BRIDGE_WAIT: counts the seconds in the reasoning, then stops by itself
+    W, W0 = "http://127.0.0.1:18768/v1", "http://127.0.0.1:18769/v1"
+    ask = lambda m, base: req("/chat/completions", {"model": m, "messages": msgs[:2], "stream": True}, base=base)
+    for m in ("drip[防截断]", "mute-long[防截断]"):
+        t = time.time()
+        code, out = ask(m, W)
+        assert 3.5 < time.time() - t < 6 and code == 200 and "等满 4 秒" in out, (m, time.time() - t, out)
+        assert out.count("已等（秒）：1") == 1 and '" 2"' in out and '" 3"' in out, out
+        assert out.rstrip().endswith("data: [DONE]"), out
+    ask("drip[防截断]", W)
+    time.sleep(1)
+    assert seen.get("drip_end", 99) < 6, seen.get("drip_end")
+    code, out = ask("drip[防截断]", W0)
+    assert code == 504 and "等满 4 秒" in out, (code, out)
+    # once the reply has started it may take as long as it likes, and the count stops
+    code, out = ask("slow-reply[防截断]", W)
+    assert '"content": "first"' in out and '"content": " last"' in out and "等满" not in out, out
+    assert '" 2"' in out and '" 3"' not in out and out.rstrip().endswith("data: [DONE]"), out
+    # a model without the suffix neither counts nor gets cut
+    code, out = ask("slow-body", W)
+    assert "已等" not in out and '"content": "late"' in out, out
     spec = importlib.util.spec_from_file_location("bridge", br.args[1])
     bridge = importlib.util.module_from_spec(spec); spec.loader.exec_module(bridge)
     assert bridge.unwrap("just prose") is None and bridge.unwrap("reply to her: hi") is None
@@ -315,3 +367,5 @@ finally:
     br.terminate()
     quiet.terminate()
     short.terminate()
+    for w in waits:
+        w.terminate()

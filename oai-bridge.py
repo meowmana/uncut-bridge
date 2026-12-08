@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """OpenAI chat/completions -> Gemini generateContent. Python 3 stdlib only."""
-import json, os, re, socket, threading, time, uuid, urllib.request, urllib.error
+import http.client, json, os, re, socket, threading, time, uuid, urllib.request, urllib.error
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 UPSTREAM = os.environ.get("OAI_BRIDGE_UPSTREAM", "http://127.0.0.1:8080").rstrip("/")
@@ -8,6 +8,9 @@ HOST = os.environ.get("OAI_BRIDGE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("OAI_BRIDGE_PORT", "8765"))
 KEEPALIVE = os.environ.get("OAI_BRIDGE_KEEPALIVE", "1") != "0"
 TIMEOUT = float(os.environ.get("OAI_BRIDGE_TIMEOUT", "600"))
+# [防截断], streamed: give up when not one word has come this long after the request, resends included
+WAIT = float(os.environ.get("OAI_BRIDGE_WAIT", "300"))
+STEP = min(15, WAIT / 4)
 REPLY_RETRIES = int(os.environ.get("OAI_BRIDGE_REPLY_RETRIES", "2"))
 DUMP = os.environ.get("OAI_BRIDGE_DUMP", "")
 SAFETY = [{"category": c, "threshold": "BLOCK_NONE"} for c in (
@@ -25,6 +28,8 @@ CUT_NOTE = "[防截断] 模型写到输出上限，正文没能交出来。请�
 REPLY_TOOL = {"name": "reply", "description": "Deliver the complete reply to the user.",
               "parameters": {"type": "object", "required": ["text"],
                              "properties": {"text": {"type": "string", "description": "The full reply, nothing omitted."}}}}
+WAIT_NOTE = "[防截断] 谷歌写完才一口气交，满 %g 秒没字就自动停。已等（秒）："
+LATE_NOTE = "[防截断] 等满 %g 秒一个字没来，已停掉。重新生成就行"
 # under [防截断] prose written outside reply() is prose Google's filter can cut mid-stream: drop that attempt, ask again
 RETRY_NOTE = "\n[防截断] 模型把正文写在了 reply 外面，已掐掉重发（第 %d 次）\n"
 LOOSE_NOTE = "\n[防截断] 模型仍把正文写在 reply 外面，这次没防住，下面是普通流式\n"
@@ -392,6 +397,8 @@ class H(BaseHTTPRequestHandler):
         lock, done, t0, last = threading.Lock(), threading.Event(), time.monotonic(), [0.0]
         # the client hung up (stop / regenerate): drop the upstream call too, or it keeps the account busy
         gone, up = threading.Event(), [None]
+        # heard = some of the reply is here; late = none of it came within WAIT; count = seconds last shown while waiting
+        heard, late, count = threading.Event(), threading.Event(), [0]
 
         def chunk(delta, fin=None):
             return json.dumps(dict(base, choices=[{"index": 0, "delta": delta, "finish_reason": fin}]), ensure_ascii=False)
@@ -431,16 +438,37 @@ class H(BaseHTTPRequestHandler):
                 with lock:
                     if done.is_set():
                         return
-                    if time.monotonic() - (last[0] or t0) >= 1:
-                        try:
+                    now = time.monotonic()
+                    waiting = reply_mode and not heard.is_set()
+                    if waiting and now - t0 >= WAIT:
+                        late.set()
+                        if up[0]:
+                            abort(up[0])
+                        return
+                    if not KEEPALIVE:
+                        continue
+                    try:
+                        if waiting and now - t0 >= count[0] + STEP:
+                            put(chunk({"reasoning_content": (" " if count[0] else WAIT_NOTE % WAIT) + f"{count[0] + STEP:g}"}))
+                            count[0] += STEP
+                        elif now - (last[0] or t0) >= 1:
                             put(chunk({"content": ""}))
-                        except OSError:
-                            gone.set()
-                            if up[0]:
-                                abort(up[0])
-                            return
+                    except OSError:
+                        gone.set()
+                        if up[0]:
+                            abort(up[0])
+                        return
 
-        if KEEPALIVE:
+        def too_late():
+            return fail(504, {"error": {"message": LATE_NOTE % WAIT}})
+
+        def hear():
+            if not heard.is_set():
+                heard.set()
+                if count[0]:
+                    emit({"reasoning_content": "\n"})
+
+        if KEEPALIVE or reply_mode:
             threading.Thread(target=tick, daemon=True).start()
         try:
             left = REPLY_RETRIES if reply_mode else 0
@@ -449,7 +477,9 @@ class H(BaseHTTPRequestHandler):
                                            data=json.dumps(payload).encode(), method="POST",
                                            headers={"Content-Type": "application/json", "x-goog-api-key": self.key()})
                 try:
-                    resp = up[0] = DIRECT.open(r, timeout=TIMEOUT)
+                    left_s = max(0.1, t0 + WAIT - time.monotonic()) if reply_mode else TIMEOUT
+                    resp = up[0] = DIRECT.open(r, timeout=min(left_s, TIMEOUT))
+                    resp.fp.raw._sock.settimeout(TIMEOUT)
                 except urllib.error.HTTPError as e:
                     raw = e.read()
                     try:
@@ -458,10 +488,13 @@ class H(BaseHTTPRequestHandler):
                         return fail(e.code, {"error": {"message": raw.decode("utf-8", "replace")}})
                 except (urllib.error.URLError, OSError) as e:
                     if timed_out(e):
-                        return fail(*silent())
+                        return too_late() if reply_mode and WAIT <= TIMEOUT else fail(*silent())
                     return fail(502, {"error": {"message": f"upstream {UPSTREAM} unreachable: {e}"}})
                 if gone.is_set():
                     return resp.close()
+                if late.is_set():
+                    resp.close()
+                    return too_late()
                 dump(f"# {time.strftime('%H:%M:%S')} {model} reply_mode={bool(reply_mode)} retries_left={left}")
                 finish, n_calls, said, again, tail = None, 0, False, False, ""
                 held, hand = None, False  # stray prose is held until it shows whether it is a typed-out reply()
@@ -479,6 +512,8 @@ class H(BaseHTTPRequestHandler):
                                 finish = "stop"
                                 break
                             text, thought, fin, calls, loose = from_gemini(g, reply_mode)
+                            if text or calls:
+                                hear()
                             if held is None and not (said or n_calls or text or calls):
                                 if not loose.strip():
                                     loose = ""
@@ -488,12 +523,14 @@ class H(BaseHTTPRequestHandler):
                                 held, loose = held + loose, ""
                                 if not hand and HAND.match(held):
                                     hand = True
+                                    hear()
                                     emit({"reasoning_content": HAND_NOTE})
                                 elif not hand and (len(held) >= 64 or text or calls):
                                     if left and not (text or calls):
                                         again = True
                                         abort(resp)
                                         break
+                                    hear()
                                     emit({"reasoning_content": LOOSE_NOTE})
                                     held, loose = None, held
                             if thought:
@@ -514,12 +551,16 @@ class H(BaseHTTPRequestHandler):
                                 break
                     except socket.timeout:
                         return fail(*silent())
-                    except (OSError, ValueError):
+                    except (OSError, ValueError, http.client.HTTPException):
                         if gone.is_set():
                             return
-                        raise
+                        if not late.is_set():
+                            raise
                 if gone.is_set():
                     return
+                # words that slipped in while it was being cut off still count
+                if late.is_set() and not (said or n_calls or hand):
+                    return too_late()
                 if held and not hand and left:
                     again = True
                 if not again:
