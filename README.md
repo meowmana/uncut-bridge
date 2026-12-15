@@ -135,7 +135,7 @@ pkill -f oai-bridge.py; sed -i '/oai-bridge/d; /OAI_BRIDGE_KEEPALIVE/d' ~/.bashr
 | `OAI_BRIDGE_KEEPALIVE` | `1`。设成 `0` 就不在等的时候递空块 |
 | `OAI_BRIDGE_REPLY_RETRIES` | `2`。带 `[防截断]` 时模型把正文写在 reply 外面，掐掉重发几次；`0` 是不重发 |
 | `OAI_BRIDGE_DUMP` | 空。设成一个文件路径，就把谷歌回的每一行原样记进去（里面有你的正文，排查完记得删） |
-| `OAI_BRIDGE_EXTRA_MODELS` | `gemini-4-argon,gemini-4-neon,gemini-4-hydrogen,gemini-4-carbon`。aistudio-api 的列表里没有也照样列出来（各带一个 `[防截断]`），逗号隔开，设成空就不加 |
+| `OAI_BRIDGE_EXTRA_MODELS` | `gemini-4-neon,gemini-4-hydrogen,gemini-4-carbon`。aistudio-api 的列表里没有也照样列出来（各带一个 `[防截断]`），逗号隔开，设成空就不加 |
 
 不想要等的时候递空块（酒馆计时会回到僵着不动的老样子）：
 
