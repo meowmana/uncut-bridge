@@ -13,6 +13,8 @@ DUMP = os.environ.get("OAI_BRIDGE_DUMP", "")
 # a preset can make the model end with this tag and a long afterword: the tag is where the reply stops, and the
 # upstream is hung up on right there, so the afterword is never shown and the call ends aborted, not finished
 END_TAG = os.environ.get("OAI_BRIDGE_END_TAG", "<chapter_end>")
+# marks where one reply() call's text stops, so a tag closing a call counts as the end of what was written
+BOUND = "\x1e"
 # always listed even when aistudio-api's own list leaves them out; sending to them never needed the list
 EXTRA_MODELS = [m.strip() for m in os.environ.get(
     "OAI_BRIDGE_EXTRA_MODELS", "gemini-4-neon,gemini-4-hydrogen,gemini-4-carbon").split(",") if m.strip()]
@@ -223,7 +225,7 @@ def from_gemini(g, reply_mode=False):
             args = fc.get("args") or {}
             sig, loose_sig = p.get("thoughtSignature") or loose_sig, None
             if reply_mode and fc.get("name") == "reply":
-                text.append(args.get("text", "") if isinstance(args, dict) else str(args))
+                text.append((args.get("text", "") if isinstance(args, dict) else str(args)) + BOUND)
             else:
                 cid = "call_" + uuid.uuid4().hex[:24]
                 if len(ISSUED) > 2000:
@@ -241,25 +243,42 @@ def from_gemini(g, reply_mode=False):
 
 
 class EndCut:
-    """Pass text through, holding back what could be the start of END_TAG; hit turns True once the tag shows."""
+    """Pass text through until END_TAG ends a piece of writing (newline, end of a reply() call, end of the stream).
+
+    A tag with more on the same line is only being talked about (a plan listing the blocks), so it is let through.
+    """
     def __init__(self):
         self.held, self.hit = "", False
 
     def feed(self, s):
-        if not END_TAG or self.hit:
-            return "" if self.hit else s
-        s = self.held + s
-        i = s.find(END_TAG)
-        if i >= 0:
-            self.held, self.hit = "", True
-            return s[:i]
-        k = next((k for k in range(min(len(END_TAG) - 1, len(s)), 0, -1) if s.endswith(END_TAG[:k])), 0)
-        self.held = s[len(s) - k:] if k else ""
-        return s[:len(s) - k]
+        if self.hit:
+            return ""
+        s, self.held = self.held + s, ""
+        if not END_TAG:
+            return s.replace(BOUND, "")
+        out, i = [], 0
+        while (j := s.find(END_TAG, i)) >= 0:
+            after = s[j + len(END_TAG):].lstrip(" \t")
+            if not after:
+                self.held = s[j:]
+                return ("".join(out) + s[i:j]).replace(BOUND, "")
+            if after[0] in "\r\n" + BOUND:
+                self.hit = True
+                return ("".join(out) + s[i:j]).replace(BOUND, "")
+            out.append(s[i:j + len(END_TAG)])
+            i = j + len(END_TAG)
+        rest = s[i:]
+        k = next((k for k in range(min(len(END_TAG) - 1, len(rest)), 0, -1) if rest.endswith(END_TAG[:k])), 0)
+        self.held = rest[len(rest) - k:] if k else ""
+        return ("".join(out) + rest[:len(rest) - k]).replace(BOUND, "")
 
     def flush(self):
+        """The stream is over: a tag still held back was the last thing written, so it counts."""
         s, self.held = self.held, ""
-        return s
+        if END_TAG and s.startswith(END_TAG):
+            self.hit = True
+            return ""
+        return s.replace(BOUND, "")
 
 
 def looping(tail):
@@ -388,9 +407,9 @@ class H(BaseHTTPRequestHandler):
             text, thought, finish, calls, loose = from_gemini(g, reply_mode)
             if text or calls or not loose.strip():
                 break
-        text += loose
-        if END_TAG and END_TAG in text:
-            text = text[:text.index(END_TAG)]
+        cut = EndCut()
+        text = cut.feed(text + loose)
+        text += cut.flush()
         if reply_mode and finish == "length" and not text and not calls:
             text = CUT_NOTE
         msg = {"role": "assistant", "content": text or (None if calls else "")}
@@ -535,7 +554,9 @@ class H(BaseHTTPRequestHandler):
                 if gone.is_set():
                     return
                 if not again:
-                    rest = cut.flush()
+                    was, rest = cut.hit, cut.flush()
+                    if cut.hit and not was:
+                        print(time.strftime("%H:%M:%S"), f"最后写的是 {END_TAG}，掐断上游", flush=True)
                     if rest:
                         emit({"content": rest})
                     break
