@@ -343,6 +343,7 @@ try:
         o = json.loads(req("/chat/completions", {"model": m, "messages": msgs})[1])
         assert o["choices"][0]["message"]["content"] == "第一段要同步 `<chapter_end>` 那块第二段", (m, o)
     assert "100-300 words" in seen["req"]["systemInstruction"]["parts"][-1]["text"], seen["req"]["systemInstruction"]
+    assert "<chapter_end> alone on a new line" in seen["req"]["systemInstruction"]["parts"][-1]["text"], seen["req"]["systemInstruction"]
     spec = importlib.util.spec_from_file_location("bridge", br.args[1])
     bridge = importlib.util.module_from_spec(spec); spec.loader.exec_module(bridge)
     assert bridge.looping(UNIT * 50) and bridge.looping("x" + UNIT * 50)

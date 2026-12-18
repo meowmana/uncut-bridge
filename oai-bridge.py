@@ -41,6 +41,10 @@ LOOSE_NOTE = "\n[防截断] 模型仍把正文写在 reply 外面，这次没防
 PARTS = ("Deliver it in parts by calling reply(text=...) several times in a row: the first part about 100-300 words, "
          "each later part about 200-450 words, each continuing exactly where the previous one stopped, until all of it "
          "is delivered. Write nothing outside the calls.")
+# so presets need no entry of their own for END_TAG under [防截断]
+END_RULE = (f" Once everything is delivered, end the last reply() text with {END_TAG} alone on a new line, then call "
+            f"reply() once more with an afterword of at least 200 words on how this part was written. Write {END_TAG} "
+            "exactly like that and only there, never earlier, in your thinking or in a plan.") if END_TAG else ""
 REPLY_RULE = "Your reply goes to the user only through reply(). " + PARTS
 REPLY_RULE_TOOLS = ("Whenever you write to the user, that text goes only through reply(). " + PARTS +
                     " The other tools stay available; call them as usual whenever they are needed.")
@@ -205,7 +209,7 @@ def with_reply_tool(req, choice):
     mode = {"mode": "ANY"} if own else {"mode": "ANY", "allowedFunctionNames": ["reply"]}
     req["tools"] = [{"functionDeclarations": own + [REPLY_TOOL]}]
     req["toolConfig"] = {"functionCallingConfig": mode}
-    req.setdefault("systemInstruction", {"parts": []})["parts"].append({"text": REPLY_RULE_TOOLS if own else REPLY_RULE})
+    req.setdefault("systemInstruction", {"parts": []})["parts"].append({"text": (REPLY_RULE_TOOLS if own else REPLY_RULE) + END_RULE})
     return True
 
 
