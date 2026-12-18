@@ -10,6 +10,9 @@ KEEPALIVE = os.environ.get("OAI_BRIDGE_KEEPALIVE", "1") != "0"
 TIMEOUT = float(os.environ.get("OAI_BRIDGE_TIMEOUT", "600"))
 REPLY_RETRIES = int(os.environ.get("OAI_BRIDGE_REPLY_RETRIES", "2"))
 DUMP = os.environ.get("OAI_BRIDGE_DUMP", "")
+# a preset can make the model end with this tag and a long afterword: the tag is where the reply stops, and the
+# upstream is hung up on right there, so the afterword is never shown and the call ends aborted, not finished
+END_TAG = os.environ.get("OAI_BRIDGE_END_TAG", "<chapter_end>")
 # always listed even when aistudio-api's own list leaves them out; sending to them never needed the list
 EXTRA_MODELS = [m.strip() for m in os.environ.get(
     "OAI_BRIDGE_EXTRA_MODELS", "gemini-4-neon,gemini-4-hydrogen,gemini-4-carbon").split(",") if m.strip()]
@@ -25,15 +28,20 @@ DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 TOOL_SUFFIX = "[防截断]"
 # reply() arrives whole or not at all: a reply cut at the output limit would otherwise show up as a blank message
 CUT_NOTE = "[防截断] 模型写到输出上限，正文没能交出来。请重新生成，或调低思考强度。"
-REPLY_TOOL = {"name": "reply", "description": "Deliver the complete reply to the user.",
+REPLY_TOOL = {"name": "reply", "description": "Deliver the next part of the reply to the user.",
               "parameters": {"type": "object", "required": ["text"],
-                             "properties": {"text": {"type": "string", "description": "The full reply, nothing omitted."}}}}
+                             "properties": {"text": {"type": "string", "description":
+                                 "This part of the reply, continuing exactly where the previous part stopped."}}}}
 # under [防截断] prose written outside reply() is prose Google's filter can cut mid-stream: drop that attempt, ask again
 RETRY_NOTE = "\n[防截断] 模型把正文写在了 reply 外面，已掐掉重发（第 %d 次）\n"
 LOOSE_NOTE = "\n[防截断] 模型仍把正文写在 reply 外面，这次没防住，下面是普通流式\n"
-REPLY_RULE = "Deliver your entire reply by calling reply(text=...). Put the complete reply in text; write nothing outside the call."
-REPLY_RULE_TOOLS = ("Whenever you write to the user, deliver that entire text by calling reply(text=...) and write nothing "
-                    "outside the call. The other tools stay available; call them as usual whenever they are needed.")
+# several reply() calls arrive one by one, so a long reply still streams in parts and END_TAG can be cut mid-way
+PARTS = ("Deliver it in parts by calling reply(text=...) several times in a row: the first part about 100-300 words, "
+         "each later part about 200-450 words, each continuing exactly where the previous one stopped, until all of it "
+         "is delivered. Write nothing outside the calls.")
+REPLY_RULE = "Your reply goes to the user only through reply(). " + PARTS
+REPLY_RULE_TOOLS = ("Whenever you write to the user, that text goes only through reply(). " + PARTS +
+                    " The other tools stay available; call them as usual whenever they are needed.")
 
 
 def to_parts(content):
@@ -232,6 +240,28 @@ def from_gemini(g, reply_mode=False):
     return "".join(text), "".join(thought), finish, calls, "".join(loose)
 
 
+class EndCut:
+    """Pass text through, holding back what could be the start of END_TAG; hit turns True once the tag shows."""
+    def __init__(self):
+        self.held, self.hit = "", False
+
+    def feed(self, s):
+        if not END_TAG or self.hit:
+            return "" if self.hit else s
+        s = self.held + s
+        i = s.find(END_TAG)
+        if i >= 0:
+            self.held, self.hit = "", True
+            return s[:i]
+        k = next((k for k in range(min(len(END_TAG) - 1, len(s)), 0, -1) if s.endswith(END_TAG[:k])), 0)
+        self.held = s[len(s) - k:] if k else ""
+        return s[:len(s) - k]
+
+    def flush(self):
+        s, self.held = self.held, ""
+        return s
+
+
 def looping(tail):
     """The last 600 chars are one short unit (4-60 chars) over and over: the model is stuck, not writing."""
     t = tail[-600:]
@@ -359,6 +389,8 @@ class H(BaseHTTPRequestHandler):
             if text or calls or not loose.strip():
                 break
         text += loose
+        if END_TAG and END_TAG in text:
+            text = text[:text.index(END_TAG)]
         if reply_mode and finish == "length" and not text and not calls:
             text = CUT_NOTE
         msg = {"role": "assistant", "content": text or (None if calls else "")}
@@ -447,7 +479,7 @@ class H(BaseHTTPRequestHandler):
                 if gone.is_set():
                     return resp.close()
                 dump(f"# {time.strftime('%H:%M:%S')} {model} reply_mode={bool(reply_mode)} retries_left={left}")
-                finish, n_calls, said, again, tail = None, 0, False, False, ""
+                finish, n_calls, said, again, tail, cut = None, 0, False, False, "", EndCut()
                 with resp:
                     try:
                         for line in resp:
@@ -475,7 +507,14 @@ class H(BaseHTTPRequestHandler):
                                 emit({"reasoning_content": thought})
                             if text or loose:
                                 said = True
-                                emit({"content": text + loose})
+                                out = cut.feed(text + loose)
+                                if out:
+                                    emit({"content": out})
+                                if cut.hit:
+                                    print(time.strftime("%H:%M:%S"), f"看到 {END_TAG}，后面的不要了，掐断上游", flush=True)
+                                    finish = "stop"
+                                    abort(resp)
+                                    break
                             for c in calls:
                                 emit({"tool_calls": [dict(c, index=n_calls)]})
                                 n_calls += 1
@@ -496,6 +535,9 @@ class H(BaseHTTPRequestHandler):
                 if gone.is_set():
                     return
                 if not again:
+                    rest = cut.flush()
+                    if rest:
+                        emit({"content": rest})
                     break
                 left -= 1
                 print(time.strftime("%H:%M:%S"), f"[防截断] 正文写在 reply 外面，重发（还剩 {left} 次）", flush=True)

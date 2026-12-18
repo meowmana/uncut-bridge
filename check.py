@@ -79,6 +79,34 @@ class Fake(BaseHTTPRequestHandler):
             except OSError:
                 pass
             return
+        if model.startswith("chapter"):
+            # the tag lands split across two chunks; whatever follows it must never reach the client
+            tools = bool(seen["req"].get("tools"))
+            bits = ["第一段", "第二段<chap", "ter_end>后记", "还有后记"]
+            part = (lambda t: {"functionCall": {"name": "reply", "args": {"text": t}}}) if tools else (lambda t: {"text": t})
+            if ":streamGenerateContent" not in self.path:
+                return self._s(200, {"candidates": [{"content": {"parts": [part(b) for b in bits]}, "finishReason": "STOP"}]})
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+            if tools:
+                bits = ["第一段", "第二段<chapter_end>后记", "还有后记"]
+            t, conn = time.time(), self.connection
+            try:
+                for b in bits:
+                    self.wfile.write(f"data: {json.dumps({'candidates': [{'content': {'parts': [part(b)]}}]})}\n\n".encode())
+                    self.wfile.flush()
+                    time.sleep(0.05)
+                conn.settimeout(0.3)
+                while time.time() - t < 6:
+                    try:
+                        if conn.recv(1) == b"":
+                            seen["chapter_hung_" + model] = time.time() - t
+                            return
+                    except TimeoutError:
+                        pass
+                self.wfile.write(b'data: {"candidates": [{"content": {"parts": [{"text": "TOO LATE"}]}, "finishReason": "STOP"}]}\n\n')
+            except OSError:
+                seen["chapter_hung_" + model] = time.time() - t
+            return
         names = [d["name"] for t in seen["req"].get("tools", []) for d in t["functionDeclarations"]]
         called = []
         if "fill" in names:
@@ -296,11 +324,31 @@ try:
     # stray prose that gets stuck repeating one short unit is hung up on instead of running to the output limit
     code, out = req("/chat/completions", {"model": "looper[防截断]", "messages": msgs, "stream": True})
     assert hits["looper"] == 3 and 30 < out.count("finally") < 100 and out.rstrip().endswith("data: [DONE]"), (hits, out.count("finally"))
+    # <chapter_end>: only what comes before it is shown, and the upstream is hung up on instead of left to finish
+    for m, want in (("chapter-a", "第一段第二段"), ("chapter-b[防截断]", "第一段第二段")):
+        code, out = req("/chat/completions", {"model": m, "messages": msgs, "stream": True})
+        said = "".join(json.loads(l[6:])["choices"][0]["delta"].get("content", "") for l in out.splitlines()
+                       if l.startswith("data: {") and '"choices"' in l)
+        assert said == want and "后记" not in out and "TOO LATE" not in out and "chapter_end" not in out, (m, out)
+        assert '"finish_reason": "stop"' in out and out.rstrip().endswith("data: [DONE]"), out
+        hung = m.removesuffix("[防截断]")
+        for _ in range(50):
+            if "chapter_hung_" + hung in seen: break
+            time.sleep(0.1)
+        assert seen.get("chapter_hung_" + hung, 99) < 3, (m, seen)
+    for m in ("chapter-c", "chapter-d[防截断]"):
+        o = json.loads(req("/chat/completions", {"model": m, "messages": msgs})[1])
+        assert o["choices"][0]["message"]["content"] == "第一段第二段", (m, o)
+    assert "100-300 words" in seen["req"]["systemInstruction"]["parts"][-1]["text"], seen["req"]["systemInstruction"]
     spec = importlib.util.spec_from_file_location("bridge", br.args[1])
     bridge = importlib.util.module_from_spec(spec); spec.loader.exec_module(bridge)
     assert bridge.looping(UNIT * 50) and bridge.looping("x" + UNIT * 50)
     assert not bridge.looping("啊" * 700) and not bridge.looping("不要" * 350) and not bridge.looping("哈哈哈，" * 50)
     assert not bridge.looping("".join(chr(0x4e00 + i * 7 % 3000) for i in range(700)))
+    cut = bridge.EndCut()
+    assert [cut.feed(x) for x in ("ab<", "x", "<chapter", "_end>x")] == ["ab", "<x", "", ""] and cut.hit
+    cut = bridge.EndCut()
+    assert cut.feed("a<chap") == "a" and cut.flush() == "<chap"
     print("all ok")
 finally:
     os.unlink(dump_path)
