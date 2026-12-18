@@ -84,10 +84,12 @@ class Fake(BaseHTTPRequestHandler):
             tools = bool(seen["req"].get("tools"))
             # a plan that only names the tag must not stop anything; a tag ending its line (or its reply call) does
             if tools:
-                bits = ["第一段", "要同步 `<chapter_end>` 那块", "第二段<chapter_end>", "后记", "还有后记"]
+                # under [防截断] only an afterword() call ends it; the tag inside reply text is just text
+                bits = ["第一段", "计划：最后单独一行写\n<chapter_end>\n", "第二段", "AFTERWORD", "还有后记"]
             else:
                 bits = ["第一段", "要同步 `<chapter_end>` 那块", "第二段<chap", "ter_end>\n后记", "还有后记"]
-            part = (lambda t: {"functionCall": {"name": "reply", "args": {"text": t}}}) if tools else (lambda t: {"text": t})
+            part = (lambda t: {"functionCall": {"name": "afterword" if t == "AFTERWORD" else "reply", "args": {"text": t}}}) \
+                if tools else (lambda t: {"text": t})
             if ":streamGenerateContent" not in self.path:
                 return self._s(200, {"candidates": [{"content": {"parts": [part(b) for b in bits]}, "finishReason": "STOP"}]})
             self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
@@ -247,7 +249,7 @@ try:
     assert g["toolConfig"]["functionCallingConfig"]["mode"] == "ANY"
     o = json.loads(req("/chat/completions", {"model": "gemini-x[防截断]", "messages": msgs[:2], "tools": tools, "tool_choice": "none"})[1])
     g = seen["req"]
-    assert [d["name"] for d in decls(g)] == ["reply"] and rule(g), g
+    assert [d["name"] for d in decls(g)] == ["reply", "afterword"] and rule(g), g
     assert o["choices"][0]["message"]["content"] == "long reply" and "tool_calls" not in o["choices"][0]["message"], o
     # while Gemini is silent an empty delta goes out every second, before and after its headers arrive
     beat = '"delta": {"content": ""}'
@@ -327,23 +329,23 @@ try:
     code, out = req("/chat/completions", {"model": "looper[防截断]", "messages": msgs, "stream": True})
     assert hits["looper"] == 3 and 30 < out.count("finally") < 100 and out.rstrip().endswith("data: [DONE]"), (hits, out.count("finally"))
     # <chapter_end>: only what comes before it is shown, and the upstream is hung up on instead of left to finish
-    want = "第一段要同步 `<chapter_end>` 那块第二段"
-    for m, want in (("chapter-a", want), ("chapter-b[防截断]", want)):
+    want, want_r = "第一段要同步 `<chapter_end>` 那块第二段", "第一段计划：最后单独一行写\n<chapter_end>\n第二段"
+    for m, want in (("chapter-a", want), ("chapter-b[防截断]", want_r)):
         code, out = req("/chat/completions", {"model": m, "messages": msgs, "stream": True})
         said = "".join(json.loads(l[6:])["choices"][0]["delta"].get("content", "") for l in out.splitlines()
                        if l.startswith("data: {") and '"choices"' in l)
-        assert said == want and "后记" not in out and "TOO LATE" not in out and out.count("chapter_end") == 1, (m, out)
+        assert said == want and "后记" not in out and "TOO LATE" not in out and out.count("chapter_end") == 1 and "AFTERWORD" not in out, (m, out)
         assert '"finish_reason": "stop"' in out and out.rstrip().endswith("data: [DONE]"), out
         hung = m.removesuffix("[防截断]")
         for _ in range(50):
             if "chapter_hung_" + hung in seen: break
             time.sleep(0.1)
         assert seen.get("chapter_hung_" + hung, 99) < 3, (m, seen)
-    for m in ("chapter-c", "chapter-d[防截断]"):
+    for m, want in (("chapter-c", want_plain := "第一段要同步 `<chapter_end>` 那块第二段"), ("chapter-d[防截断]", want_r)):
         o = json.loads(req("/chat/completions", {"model": m, "messages": msgs})[1])
-        assert o["choices"][0]["message"]["content"] == "第一段要同步 `<chapter_end>` 那块第二段", (m, o)
+        assert o["choices"][0]["message"]["content"] == want, (m, o)
     assert "100-300 words" in seen["req"]["systemInstruction"]["parts"][-1]["text"], seen["req"]["systemInstruction"]
-    assert "<chapter_end> alone on a new line" in seen["req"]["systemInstruction"]["parts"][-1]["text"], seen["req"]["systemInstruction"]
+    assert "call afterword(" in seen["req"]["systemInstruction"]["parts"][-1]["text"], seen["req"]["systemInstruction"]
     spec = importlib.util.spec_from_file_location("bridge", br.args[1])
     bridge = importlib.util.module_from_spec(spec); spec.loader.exec_module(bridge)
     assert bridge.looping(UNIT * 50) and bridge.looping("x" + UNIT * 50)
