@@ -10,11 +10,6 @@ KEEPALIVE = os.environ.get("OAI_BRIDGE_KEEPALIVE", "1") != "0"
 TIMEOUT = float(os.environ.get("OAI_BRIDGE_TIMEOUT", "600"))
 REPLY_RETRIES = int(os.environ.get("OAI_BRIDGE_REPLY_RETRIES", "2"))
 DUMP = os.environ.get("OAI_BRIDGE_DUMP", "")
-# a preset can make the model end with this tag and a long afterword: the tag is where the reply stops, and the
-# upstream is hung up on right there, so the afterword is never shown and the call ends aborted, not finished
-END_TAG = os.environ.get("OAI_BRIDGE_END_TAG", "<chapter_end>")
-# marks where one reply() call's text stops, so a tag closing a call counts as the end of what was written
-BOUND = "\x1e"
 # always listed even when aistudio-api's own list leaves them out; sending to them never needed the list
 EXTRA_MODELS = [m.strip() for m in os.environ.get(
     "OAI_BRIDGE_EXTRA_MODELS", "gemini-4-neon,gemini-4-hydrogen,gemini-4-carbon").split(",") if m.strip()]
@@ -30,30 +25,15 @@ DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 TOOL_SUFFIX = "[防截断]"
 # reply() arrives whole or not at all: a reply cut at the output limit would otherwise show up as a blank message
 CUT_NOTE = "[防截断] 模型写到输出上限，正文没能交出来。请重新生成，或调低思考强度。"
-REPLY_TOOL = {"name": "reply", "description": "Deliver the next part of the reply to the user.",
+REPLY_TOOL = {"name": "reply", "description": "Deliver the complete reply to the user.",
               "parameters": {"type": "object", "required": ["text"],
-                             "properties": {"text": {"type": "string", "description":
-                                 "This part of the reply, continuing exactly where the previous part stopped."}}}}
+                             "properties": {"text": {"type": "string", "description": "The full reply, nothing omitted."}}}}
 # under [防截断] prose written outside reply() is prose Google's filter can cut mid-stream: drop that attempt, ask again
 RETRY_NOTE = "\n[防截断] 模型把正文写在了 reply 外面，已掐掉重发（第 %d 次）\n"
 LOOSE_NOTE = "\n[防截断] 模型仍把正文写在 reply 外面，这次没防住，下面是普通流式\n"
-# several reply() calls arrive one by one, so a long reply still streams in parts and END_TAG can be cut mid-way
-PARTS = ("Deliver it in parts by calling reply(text=...) several times in a row: the first part about 100-300 words, "
-         "each later part about 200-450 words, each continuing exactly where the previous one stopped, until all of it "
-         "is delivered. Write nothing outside the calls.")
-# under [防截断] the end is a call to afterword(), which a plan or thinking can mention but never make; with END_TAG
-# set (the on/off switch) the reply is cut right there, so presets need no entry of their own
-AFTERWORD_TOOL = {"name": "afterword", "description": "Call once, only after every part has been delivered through "
-                  "reply(): an afterword about how this part was written. Never put the afterword in reply().",
-                  "parameters": {"type": "object", "required": ["text"],
-                                 "properties": {"text": {"type": "string", "description": "At least 200 words."}}}}
-END_RULE = (" Once every part is delivered, call afterword(text=...) once with at least 200 words on how this part "
-            "was written; never put the afterword in reply().") if END_TAG else ""
-# stands in for an afterword() call inside reply text; no model writes it
-AFTER = "\x1f"
-REPLY_RULE = "Your reply goes to the user only through reply(). " + PARTS
-REPLY_RULE_TOOLS = ("Whenever you write to the user, that text goes only through reply(). " + PARTS +
-                    " The other tools stay available; call them as usual whenever they are needed.")
+REPLY_RULE = "Deliver your entire reply by calling reply(text=...). Put the complete reply in text; write nothing outside the call."
+REPLY_RULE_TOOLS = ("Whenever you write to the user, deliver that entire text by calling reply(text=...) and write nothing "
+                    "outside the call. The other tools stay available; call them as usual whenever they are needed.")
 
 
 def to_parts(content):
@@ -212,12 +192,10 @@ def with_reply_tool(req, choice):
     own = [] if choice == "none" else [d for t in req.get("tools", []) for d in t["functionDeclarations"]]
     if own and (choice not in (None, "auto") or any(d["name"] == "reply" for d in own)):
         return False  # the caller forces one of its own tools, or already owns the name
-    # a caller with tools of its own (a table filler, say) is not writing a chapter: no afterword for it
-    mine = [REPLY_TOOL, AFTERWORD_TOOL] if END_TAG and not own else [REPLY_TOOL]
-    mode = {"mode": "ANY"} if own else {"mode": "ANY", "allowedFunctionNames": [d["name"] for d in mine]}
-    req["tools"] = [{"functionDeclarations": own + mine}]
+    mode = {"mode": "ANY"} if own else {"mode": "ANY", "allowedFunctionNames": ["reply"]}
+    req["tools"] = [{"functionDeclarations": own + [REPLY_TOOL]}]
     req["toolConfig"] = {"functionCallingConfig": mode}
-    req.setdefault("systemInstruction", {"parts": []})["parts"].append({"text": REPLY_RULE_TOOLS if own else REPLY_RULE + END_RULE})
+    req.setdefault("systemInstruction", {"parts": []})["parts"].append({"text": REPLY_RULE_TOOLS if own else REPLY_RULE})
     return True
 
 
@@ -236,10 +214,8 @@ def from_gemini(g, reply_mode=False):
             fc = p["functionCall"]
             args = fc.get("args") or {}
             sig, loose_sig = p.get("thoughtSignature") or loose_sig, None
-            if reply_mode and END_TAG and fc.get("name") == "afterword":
-                text.append(AFTER + BOUND)
-            elif reply_mode and fc.get("name") == "reply":
-                text.append((args.get("text", "") if isinstance(args, dict) else str(args)) + BOUND)
+            if reply_mode and fc.get("name") == "reply":
+                text.append(args.get("text", "") if isinstance(args, dict) else str(args))
             else:
                 cid = "call_" + uuid.uuid4().hex[:24]
                 if len(ISSUED) > 2000:
@@ -254,45 +230,6 @@ def from_gemini(g, reply_mode=False):
             loose_sig = p.get("thoughtSignature") or loose_sig
     finish = "tool_calls" if calls else FINISH.get(c.get("finishReason", "STOP"), "stop")
     return "".join(text), "".join(thought), finish, calls, "".join(loose)
-
-
-class EndCut:
-    """Pass text through until self.tag ends a piece of writing (newline, end of a reply() call, end of the stream).
-
-    A tag with more on the same line is only being talked about (a plan listing the blocks), so it is let through.
-    """
-    def __init__(self, tag=None):
-        self.held, self.hit, self.tag = "", False, END_TAG if tag is None else tag
-
-    def feed(self, s):
-        if self.hit:
-            return ""
-        s, self.held = self.held + s, ""
-        if not self.tag:
-            return s.replace(BOUND, "")
-        out, i = [], 0
-        while (j := s.find(self.tag, i)) >= 0:
-            after = s[j + len(self.tag):].lstrip(" \t")
-            if not after:
-                self.held = s[j:]
-                return ("".join(out) + s[i:j]).replace(BOUND, "")
-            if after[0] in "\r\n" + BOUND:
-                self.hit = True
-                return ("".join(out) + s[i:j]).replace(BOUND, "")
-            out.append(s[i:j + len(self.tag)])
-            i = j + len(self.tag)
-        rest = s[i:]
-        k = next((k for k in range(min(len(self.tag) - 1, len(rest)), 0, -1) if rest.endswith(self.tag[:k])), 0)
-        self.held = rest[len(rest) - k:] if k else ""
-        return ("".join(out) + rest[:len(rest) - k]).replace(BOUND, "")
-
-    def flush(self):
-        """The stream is over: a tag still held back was the last thing written, so it counts."""
-        s, self.held = self.held, ""
-        if self.tag and s.startswith(self.tag):
-            self.hit = True
-            return ""
-        return s.replace(BOUND, "")
 
 
 def looping(tail):
@@ -421,9 +358,7 @@ class H(BaseHTTPRequestHandler):
             text, thought, finish, calls, loose = from_gemini(g, reply_mode)
             if text or calls or not loose.strip():
                 break
-        cut = EndCut(AFTER if reply_mode and END_TAG else None)
-        text = cut.feed(text + loose)
-        text += cut.flush()
+        text += loose
         if reply_mode and finish == "length" and not text and not calls:
             text = CUT_NOTE
         msg = {"role": "assistant", "content": text or (None if calls else "")}
@@ -512,7 +447,7 @@ class H(BaseHTTPRequestHandler):
                 if gone.is_set():
                     return resp.close()
                 dump(f"# {time.strftime('%H:%M:%S')} {model} reply_mode={bool(reply_mode)} retries_left={left}")
-                finish, n_calls, said, again, tail, cut = None, 0, False, False, "", EndCut(AFTER if reply_mode and END_TAG else None)
+                finish, n_calls, said, again, tail = None, 0, False, False, ""
                 with resp:
                     try:
                         for line in resp:
@@ -540,14 +475,7 @@ class H(BaseHTTPRequestHandler):
                                 emit({"reasoning_content": thought})
                             if text or loose:
                                 said = True
-                                out = cut.feed(text + loose)
-                                if out:
-                                    emit({"content": out})
-                                if cut.hit:
-                                    print(time.strftime("%H:%M:%S"), f"看到结尾（{END_TAG} 或 afterword），后面的不要了，掐断上游", flush=True)
-                                    finish = "stop"
-                                    abort(resp)
-                                    break
+                                emit({"content": text + loose})
                             for c in calls:
                                 emit({"tool_calls": [dict(c, index=n_calls)]})
                                 n_calls += 1
@@ -568,11 +496,6 @@ class H(BaseHTTPRequestHandler):
                 if gone.is_set():
                     return
                 if not again:
-                    was, rest = cut.hit, cut.flush()
-                    if cut.hit and not was:
-                        print(time.strftime("%H:%M:%S"), f"最后写的是 {END_TAG}，掐断上游", flush=True)
-                    if rest:
-                        emit({"content": rest})
                     break
                 left -= 1
                 print(time.strftime("%H:%M:%S"), f"[防截断] 正文写在 reply 外面，重发（还剩 {left} 次）", flush=True)
